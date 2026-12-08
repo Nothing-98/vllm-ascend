@@ -1637,6 +1637,35 @@ def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker):
         worker._build_attention_transfer_arrays(bad_len, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
 
 
+@pytest.mark.parametrize(
+    ("local_shape", "remote_shape"),
+    [
+        ((1, 32, 8), (2, 16, 8)),  # TP1 NHD -> TP1 HND with identical block bytes
+        ((2, 16, 8), (1, 32, 8)),  # TP1 HND -> TP1 NHD with identical block bytes
+    ],
+)
+def test_build_attention_transfer_arrays_rejects_tp1_nhd_hnd_mismatch(worker, local_shape, remote_shape):
+    worker.tp_size = 1
+    worker.transfer_metadata.block_shapes[0] = [local_shape, local_shape]
+    worker.transfer_metadata.block_lens[0] = [512, 512]
+    worker.transfer_metadata.block_strides[0] = [512, 512]
+    remote = remote_metadata(tp_size=1, heads=remote_shape[0])
+    pp = remote.metadata_by_pp_rank[0]
+    pp.block_shapes[0] = [remote_shape, remote_shape]
+    pp.block_lens[0] = [512, 512]
+    pp.block_strides[0] = [512, 512]
+    tp_worker = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    batch = push_worker.LayerTransferBatch(
+        "model.layers.0.attn",
+        (0, 0, 0),
+        remote,
+        (push_worker.LayerTransferRequest("d-nhd", (1,), (10,), 0, 4),),
+        Event(),
+    )
+    with pytest.raises(ValueError, match="P/D cache slice lengths differ"):
+        worker._build_attention_transfer_arrays(batch, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
+
+
 def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
     backends = SimpleNamespace(MAMBA1="mamba1", MAMBA2="mamba2", GDN_ATTN="gdn")
     monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends, raising=False)

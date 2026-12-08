@@ -231,17 +231,31 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
 
 
 @pytest.mark.parametrize(
-    ("heads", "shape", "step", "error"),
+    ("tp_size", "heads", "shape", "step", "error"),
     [
-        (2, (2, 16, 2, 8), 1, "exactly one KV head"),
-        (16, (2, 16, 16, 8), 1, "cannot distinguish HND from NHD"),
-        (1, (2, 16, 1, 16), 2, "contiguous bytes"),
+        (None, 2, (2, 16, 2, 8), 1, "exactly one KV head"),
+        (2, 2, (2, 16, 2, 8), 1, "exactly one KV head"),
+        (1, 2, (2, 16, 2, 16), 2, "contiguous bytes"),
+        (1, 16, (2, 16, 16, 8), 1, "cannot distinguish HND from NHD"),
+        (1, 1, (2, 16, 1, 16), 2, "contiguous bytes"),
     ],
 )
-def test_transfer_block_shape_rejects_unsupported_cache(heads, shape, step, error) -> None:
+def test_transfer_block_shape_rejects_unsupported_cache(tp_size, heads, shape, step, error) -> None:
     cache = torch.empty(shape, dtype=torch.float16)[..., ::step]
     with pytest.raises(ValueError, match=error):
-        MooncakeBaseConnectorWorker._get_transfer_block_shape(make_full_spec(num_kv_heads=heads), cache)
+        MooncakeBaseConnectorWorker._get_transfer_block_shape(
+            make_full_spec(num_kv_heads=heads), cache, tp_size=tp_size
+        )
+
+
+def test_transfer_block_shape_flattens_contiguous_multi_head_nhd_for_tp1() -> None:
+    cache = torch.empty((2, 16, 2, 8), dtype=torch.float16)
+
+    assert MooncakeBaseConnectorWorker._get_transfer_block_shape(
+        make_full_spec(num_kv_heads=2),
+        cache,
+        tp_size=1,
+    ) == (1, 32, 8)
 
 
 @pytest.mark.parametrize(

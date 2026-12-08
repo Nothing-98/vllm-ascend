@@ -1163,6 +1163,45 @@ def test_attention_address_generation_handles_partial_head_overlap() -> None:
     assert _flatten_chunks(src, dst, lengths) == ([1000 + 1024 + 512], [6000 + 2 * 512], [512])
 
 
+@pytest.mark.parametrize(
+    ("local_shape", "remote_shape"),
+    [
+        ((1, 32, 8), (2, 16, 8)),  # TP1 NHD <-> TP1 HND with identical block bytes
+        ((2, 16, 8), (1, 32, 8)),  # TP1 HND <-> TP1 NHD with identical block bytes
+    ],
+)
+def test_tp1_nhd_and_hnd_same_block_bytes_are_rejected(local_shape, remote_shape) -> None:
+    thread = make_thread(
+        tp_size=1,
+        tp_rank=0,
+        kv_cache_specs=[make_full_spec(num_kv_heads=2)],
+        block_shapes=[[local_shape]],
+        block_lens=[[512]],
+        block_strides=[[512]],
+        kv_caches_base_addr=[[1000]],
+    )
+    remote = make_pp_metadata(
+        block_shapes=[[remote_shape]],
+        block_lens=[[512]],
+        block_strides=[[512]],
+        tp_base_addrs={0: [[5000]]},
+    )
+    with pytest.raises(ValueError, match="head"):
+        thread._append_spec_transfer_addresses(
+            0,
+            remote_pcp_rank=0,
+            remote_tp_rank=0,
+            remote_pcp_size=1,
+            remote_tp_size=1,
+            remote_dcp_size=1,
+            transfer_entries_by_layer={(0, 0): [("request", [1], [2])]},
+            remote_metadata=remote,
+            src_list=[],
+            dst_list=[],
+            length_list=[],
+        )
+
+
 @pytest.mark.parametrize(("local_tp", "local_pcp"), [(1, 4), (4, 1), (2, 2)])
 @pytest.mark.parametrize(("remote_tp", "remote_pcp"), [(1, 4), (4, 1), (2, 2)])
 @pytest.mark.parametrize("worker_rank", [1, 2, 3])
