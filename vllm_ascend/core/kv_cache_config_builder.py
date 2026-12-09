@@ -186,6 +186,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         attention = getattr(vllm_config, "attention_config", None)
         if getattr(attention, "hisparse_config", None) is not None:
             groups = super().get_kv_cache_groups(vllm_config, configs)
+            groups = _merge_hisparse_uniform_groups(groups)
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
@@ -664,3 +665,77 @@ def _place_deepseek_v4_cache(vllm_config, groups, layouts, num_blocks: int) -> K
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+def _merge_hisparse_uniform_groups(groups: list) -> list:
+    """Pack identical single-layer Mamba/CircularBuffer groups in HiSparse HMA.
+
+    vLLM's generic hybrid grouper caps group size at the smallest group (1 when
+    PLE/MTP layers are present), which splits 30 identical GDN layers and 10
+    identical raw-key circular layers into 40 separate 1-layer groups, causing
+    massive per-step Host metadata overhead (~30 ms/step). Packing identical
+    non-host specs up to the existing multi-layer group size (e.g. 10) keeps
+    shared-pool bytes_per_block unchanged while cutting group count ~4x.
+    """
+    from math import ceil
+
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+
+    target_size = max((len(g.layer_names) for g in groups if not getattr(g, "host_resident", False)), default=1)
+    if target_size <= 1:
+        return groups
+
+    buckets: dict[tuple, list[tuple[int, object]]] = defaultdict(list)
+    for idx, group in enumerate(groups):
+        if getattr(group, "host_resident", False) or len(group.layer_names) != 1:
+            continue
+        configs = getattr(group, "kv_cache_configs", None)
+        if not configs or len(configs) != 1:
+            continue
+        cfg = next(iter(configs.values()))
+        spec = cfg.spec
+        if not isinstance(spec, (MambaSpec, CircularBufferSpec)):
+            continue
+        key = (
+            spec,
+            getattr(group, "is_eagle_group", False),
+            getattr(group, "enable_kv_transfer", True),
+            getattr(group, "role", None),
+        )
+        buckets[key].append((idx, group))
+
+    replacements: dict[int, list] = {}
+    dropped: set[int] = set()
+    for members in buckets.values():
+        if len(members) <= 1:
+            continue
+        first_idx = members[0][0]
+        template = members[0][1]
+        dropped.update(idx for idx, _ in members)
+        num_chunks = ceil(len(members) / target_size)
+        merged_list = []
+        for i in range(num_chunks):
+            chunk = members[i::num_chunks]
+            merged_configs = {}
+            for _, g in chunk:
+                merged_configs.update(g.kv_cache_configs)
+            merged_list.append(
+                KVCacheGroup.from_layers(
+                    merged_configs,
+                    host_resident=getattr(template, "host_resident", False),
+                    enable_kv_transfer=getattr(template, "enable_kv_transfer", True),
+                    role=getattr(template, "role", None),
+                )
+            )
+        replacements[first_idx] = merged_list
+
+    if not replacements:
+        return groups
+
+    result = []
+    for idx, group in enumerate(groups):
+        if idx in replacements:
+            result.extend(replacements[idx])
+        if idx not in dropped:
+            result.append(group)
+    return result

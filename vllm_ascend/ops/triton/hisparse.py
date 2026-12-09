@@ -407,3 +407,37 @@ def _invalidate_recycled_groups(
         low = tl.where(advance, middle + 1, low)
     key = tl.load(blocks + low, mask=valid & (low < BLOCK_COUNT), other=0)
     tl.store(table + state * HOT + slot, _INVALID_INDEX, mask=valid & (low < BLOCK_COUNT) & (key == page))
+
+
+@triton.jit
+def gather_kv_split_kernel(
+    packed_ptr,
+    physical_ptr,
+    fallback_ptr,
+    key_out_ptr,
+    val_out_ptr,
+    PACKED_ROW_STRIDE: tl.constexpr,
+    NUM_ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    """Fused gather + K/V split from packed HiSparse Hot cache into BNSD K/V."""
+    q = tl.program_id(0)
+    w_offs = tl.program_id(1) * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w_offs < WIDTH
+
+    idx = tl.load(physical_ptr + q * WIDTH + w_offs, mask=w_mask, other=-1)
+    fb = tl.maximum(tl.load(fallback_ptr + q), 0)
+    valid = (idx >= 0) & (idx < NUM_ROWS)
+    src = tl.where(valid, idx, fb).to(tl.int64)
+
+    d_offs = tl.arange(0, HEAD_DIM)
+    for h in tl.static_range(NUM_KV_HEADS):
+        row_base = src[:, None] * PACKED_ROW_STRIDE + h * (2 * HEAD_DIM)
+        k_vals = tl.load(packed_ptr + row_base + d_offs[None, :], mask=w_mask[:, None], other=0)
+        v_vals = tl.load(packed_ptr + row_base + HEAD_DIM + d_offs[None, :], mask=w_mask[:, None], other=0)
+        out_base = (q * NUM_KV_HEADS + h) * (WIDTH * HEAD_DIM) + w_offs[:, None] * HEAD_DIM
+        tl.store(key_out_ptr + out_base + d_offs[None, :], k_vals, mask=w_mask[:, None])
+        tl.store(val_out_ptr + out_base + d_offs[None, :], v_vals, mask=w_mask[:, None])

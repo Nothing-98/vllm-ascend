@@ -27,6 +27,7 @@ from vllm_ascend.attention.sfa_hisparse import (
     finish_hisparse_kv_update,
 )
 from vllm_ascend.hisparse.cache_ops import packed_cache_row_capacity
+from vllm_ascend.ops.triton.hisparse import gather_kv_split_kernel
 from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
@@ -187,15 +188,45 @@ def _attend_resolved_rows(
             invalid = invalid | (physical >= num_rows)
             fallback = physical.masked_fill(invalid, -1).amax(dim=1, keepdim=True)
 
-        # Keep masked lanes away from unmapped storage, which may contain NaNs.
-        source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
-        selected = rows.index_select(0, source_indices.long().flatten())
-        key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
+        # Fused gather + K/V split into BNSD contiguous buffers, avoiding
+        # intermediate [K, V] GatherV3 + transpose + split + 2x Slice copies.
+        if (
+            dim > 0
+            and (dim & (dim - 1)) == 0
+            and physical.is_contiguous()
+            and packed.stride(-1) == 1
+        ):
+            from vllm.triton_utils import triton
+
+            key = torch.empty((num_queries, num_kv_heads, width, dim), dtype=packed.dtype, device=packed.device)
+            value = torch.empty((num_queries, num_kv_heads, width, dim), dtype=packed.dtype, device=packed.device)
+            block_w = 64
+            gather_kv_split_kernel[(num_queries, triton.cdiv(width, block_w))](
+                packed,
+                physical,
+                fallback.contiguous(),
+                key,
+                value,
+                PACKED_ROW_STRIDE=packed.stride(1),
+                NUM_ROWS=num_rows,
+                WIDTH=width,
+                NUM_KV_HEADS=num_kv_heads,
+                HEAD_DIM=dim,
+                BLOCK_W=block_w,
+                multibuffer=False,
+            )
+        else:
+            # Keep masked lanes away from unmapped storage, which may contain NaNs.
+            source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
+            selected = rows.index_select(0, source_indices.long().flatten())
+            key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
+            key = key.contiguous()
+            value = value.contiguous()
 
         result, _ = torch_npu.npu_fused_infer_attention_score(
             query.unsqueeze(2).contiguous(),
-            key.contiguous(),
-            value.contiguous(),
+            key,
+            value,
             num_heads=query.shape[1],
             num_key_value_heads=num_kv_heads,
             input_layout="BNSD",
