@@ -21,6 +21,11 @@ def _value(value):
     return np.asarray(value).view(_Value)
 
 
+def _sort(value, dim, descending):
+    ordered = np.sort(value, axis=dim)
+    return _value(np.flip(ordered, axis=dim) if descending else ordered)
+
+
 class _Pointer:
     def __init__(self, storage, offset=0):
         self.storage, self.offset = storage, offset
@@ -34,13 +39,7 @@ class _Language:
     constexpr = object
     static_range = staticmethod(range)
     row = 0
-    extra = SimpleNamespace(
-        cann=SimpleNamespace(
-            extension=SimpleNamespace(
-                sort=lambda keys, dim, descending: _value(np.sort(keys, axis=dim)),
-            ),
-        ),
-    )
+    extra = SimpleNamespace(cann=SimpleNamespace(extension=SimpleNamespace(sort=_sort)))
 
     def program_id(self, axis):
         return _value(self.row)
@@ -122,7 +121,8 @@ def load_cpu_preparation():
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     }
     exec(compile(module, str(source), "exec"), namespace)
-    namespace["_prepare_qsa_gbsa_rows_kernel"] = _Kernel(namespace["_prepare_qsa_gbsa_rows_kernel"], language)
+    for name in ("_copy_qsa_compact_rows_kernel", "_prepare_qsa_gbsa_rows_kernel"):
+        namespace[name] = _Kernel(namespace[name], language)
     return namespace["prepare_qsa_gbsa_inputs"]
 
 
@@ -151,17 +151,20 @@ def make_inputs(groups, tail, pattern, dtype, rows=7):
     return compact, positions, lengths, requests, table
 
 
-@pytest.mark.parametrize("groups", [1, 2, 31, 128, 511, 512])
+@pytest.mark.parametrize("groups", [1, 2, 16, 17, 31, 128, 511, 512])
 @pytest.mark.parametrize("tail", range(4))
 @pytest.mark.parametrize("pattern", ["full", "prefix", "holes", "invalid"])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("heads", [1, 2])
-def test_kernel_integer_semantics(groups, tail, pattern, dtype, heads):
+@pytest.mark.parametrize("sort_complete_groups", [False, True])
+def test_kernel_integer_semantics(groups, tail, pattern, dtype, heads, sort_complete_groups):
     compact, positions, lengths, requests, table = make_inputs(groups, tail, pattern, dtype)
-    expected = reference_prepare(compact, positions, lengths, requests, table, heads)
-    prepare = load_cpu_preparation()
-    options = {"sort_complete_groups": False} if "sort_complete_groups" in (prepare.__kwdefaults__ or {}) else {}
-    actual = prepare(compact, positions, lengths, requests, table, heads, **options)
+    expected = reference_prepare(
+        compact, positions, lengths, requests, table, heads, sort_complete_groups=sort_complete_groups
+    )
+    actual = load_cpu_preparation()(
+        compact, positions, lengths, requests, table, heads, sort_complete_groups=sort_complete_groups
+    )
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
@@ -172,30 +175,6 @@ def test_empty_preparation():
     expected = reference_prepare(compact, positions, lengths, requests, table, 2)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("groups", [31, 32, 127, 511, 512])
-@pytest.mark.parametrize("tail", range(4))
-@pytest.mark.parametrize("pattern", ["full", "holes", "invalid"])
-def test_sort_complete_groups_preserves_selected_multiset(groups, tail, pattern):
-    prepare = load_cpu_preparation()
-    if "sort_complete_groups" not in (prepare.__kwdefaults__ or {}):
-        pytest.skip("Sorted preparation is an optional projection-PR extension")
-    compact, positions, lengths, requests, table = make_inputs(groups, tail, pattern, torch.int32)
-    if pattern == "full":
-        compact[:, 0] = compact[:, 2]
-    expected = reference_prepare(compact, positions, lengths, requests, table, 2)
-    actual = prepare(compact, positions, lengths, requests, table, 2)
-    for result, reference in zip(actual[1:], expected[1:], strict=True):
-        torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    for head in range(2):
-        for row, count in enumerate(expected[1][head].tolist()):
-            # Implicit residual mode reports complete groups only; the tail
-            # remains encoded by visible length instead of occupying a slot.
-            complete = count
-            selected = expected[0][head, row, :complete]
-            torch.testing.assert_close(actual[0][head, row, :complete], selected.sort().values)
-            assert (actual[0][head, row, count:] == -1).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
