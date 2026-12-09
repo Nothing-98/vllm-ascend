@@ -66,9 +66,16 @@ def _contiguous_page_ranges(
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
-    def __init__(self, *, qsa: bool, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        qsa: bool,
+        strided_kernel_blocks: dict[int, tuple[int, int]] | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self._qsa = qsa
+        self._strided_kernel_blocks = strided_kernel_blocks or {}
 
     def _append_spec_transfer_addresses(
         self,
@@ -94,6 +101,23 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
         }
         ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
+        if ordinary and self._strided_kernel_blocks:
+            remapped_ordinary = {}
+            for pair, entries in ordinary.items():
+                stride_info = self._strided_kernel_blocks.get(pair[0])
+                if stride_info is None:
+                    remapped_ordinary[pair] = entries
+                else:
+                    scale, kstride = stride_info
+                    remapped_ordinary[pair] = [
+                        (
+                            req_id,
+                            [(bid // scale) * kstride + (bid % scale) for bid in local_ids],
+                            remote_ids,
+                        )
+                        for req_id, local_ids, remote_ids in entries
+                    ]
+            ordinary = remapped_ordinary
         if ordinary:
             super()._append_spec_transfer_addresses(
                 spec_index,
@@ -331,6 +355,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if group_id not in transfer_group_ids
             for name in group.layer_names
         }
+        self._strided_kernel_blocks: dict[str, tuple[int, int]] = {}
         caches = {name: cache for name, cache in kv_caches.items() if name not in excluded_layers}
         if self.kv_transfer_config.is_kv_consumer:
             self._prepare_destination_caches(caches, transfer_group_ids)
@@ -346,6 +371,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             for name in layers:
                 for cache in as_kv_cache_tensors(caches.get(name)):
                     if cache.shape[0] % logical_blocks:
+                        stride_info = self._strided_kernel_blocks.get(name)
+                        if stride_info is not None:
+                            scale, kstride = stride_info
+                            if cache.shape[0] == (logical_blocks - 1) * kstride + scale:
+                                continue
                         raise ValueError(
                             f"KV cache layer {name!r} has {cache.shape[0]} physical blocks "
                             f"for {logical_blocks} logical blocks."
@@ -385,6 +415,21 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                     parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
                     if not parts or any(part.numel() == 0 for part in parts):
                         raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
+                    orig_parts = as_kv_cache_tensors(caches.get(name))
+                    if len(parts) == 1 and len(orig_parts) == 1 and parts[0].ndim >= 2 and orig_parts[0].ndim >= 2:
+                        logical_blocks = orig_parts[0].shape[0]
+                        orig_elems = orig_parts[0][0].numel()
+                        kernel_elems = parts[0][0].numel()
+                        if (
+                            logical_blocks > 1
+                            and kernel_elems > 0
+                            and orig_elems % kernel_elems == 0
+                            and parts[0].shape[0] % logical_blocks != 0
+                        ):
+                            scale = orig_elems // kernel_elems
+                            if scale > 1 and (parts[0].shape[0] - scale) % (logical_blocks - 1) == 0:
+                                kstride = (parts[0].shape[0] - scale) // (logical_blocks - 1)
+                                self._strided_kernel_blocks[name] = (scale, kstride)
                     caches[name] = parts
             elif group.role == "hisparse_indexer":
                 for name in group.layer_names:
@@ -400,10 +445,17 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         host_blocks = config.hisparse_host_num_blocks
         assert host_blocks is not None
         scales = list(metadata.block_size_scales)
+        strided_by_index: dict[int, tuple[int, int]] = {}
+        strided_map = getattr(self, "_strided_kernel_blocks", {})
         for index, (group_id, name) in enumerate(zip(metadata.group_indices, metadata.layer_names, strict=True)):
             if group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
+            elif name in strided_map:
+                scale, kstride = strided_map[name]
+                scales[index] = [scale] * len(scales[index])
+                strided_by_index[index] = (scale, kstride)
+        self._strided_kernel_blocks_by_index = strided_by_index
         host_layers = tuple(sorted(name for i in host_groups for name in config.kv_cache_groups[i].layer_names))
         self.xfer_handshake_metadata = replace(
             metadata,
@@ -420,7 +472,12 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
-        return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=self._qsa)
+        return self._build_recving_thread(
+            _HiSparsePullThread,
+            ready_event,
+            qsa=self._qsa,
+            strided_kernel_blocks=getattr(self, "_strided_kernel_blocks_by_index", None),
+        )
 
 
 class _HiSparseMooncakePDWorker(_HiSparseDestinationCaches, MooncakePullConnectorWorker):
@@ -432,7 +489,12 @@ class _HiSparseMooncakePDWorker(_HiSparseDestinationCaches, MooncakePullConnecto
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
-        return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=self._qsa)
+        return self._build_recving_thread(
+            _HiSparsePullThread,
+            ready_event,
+            qsa=self._qsa,
+            strided_kernel_blocks=getattr(self, "_strided_kernel_blocks_by_index", None),
+        )
 
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):

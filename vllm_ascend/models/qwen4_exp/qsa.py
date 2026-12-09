@@ -1302,6 +1302,21 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
     return bool(cache_config is not None and getattr(cache_config, "user_specified_block_size", False))
 
 
+class AscendQSACompressedKey128Backend(QSAIndexerBackend):
+    @staticmethod
+    def get_name() -> str:
+        return "QWEN4_EXP_QSA_COMPRESSED_KEY_128_ASCEND"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        # In P/D disaggregation without an explicit shared --block-size, P packs
+        # compressed keys with the 128-token main QSA group while HiSparse D
+        # scales the standalone indexer group to match Mamba page size (e.g.
+        # 3584 = 28 * 128). Pinning the kernel block size to GBSA_PAGE_SIZE
+        # keeps local and remote kernel block sizes identical for Mooncake.
+        return [GBSA_PAGE_SIZE]
+
+
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
@@ -1311,6 +1326,8 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
+        if block_size and block_size % GBSA_PAGE_SIZE == 0 and not self.large_indexer_pages:
+            return AscendQSACompressedKey128Backend
         return super().get_attn_backend()
 
 

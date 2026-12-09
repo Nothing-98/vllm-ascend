@@ -145,8 +145,10 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
     if layer.kv_cache_torch_dtype != torch.bfloat16:
         raise NotImplementedError("QSA HiSparse requires BF16 KV")
     rows = get_sparse_mla_index_group_max_rows(config)
-    # The resolver also needs a slot for each token in the partial group.
-    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.output_width))
+    # The resolver consumes expanded logical token IDs (full groups + partial-group tail),
+    # even when #24887 narrows `indexer.output_width` to compact group IDs.
+    expanded_width = layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS
+    scratch = layer.topk_indices_buffer.new_empty((rows, expanded_width))
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
         True, config, row_width=layer.num_kv_heads * 2 * layer.head_dim, kv_cache_dtype=layer.kv_cache_dtype
     )
