@@ -29,7 +29,10 @@ from vllm_ascend.ops.triton.hisparse import (
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
+# Cover C64/C128 + MTP3 decode batches (e.g. 32..128 reqs/DP * 4 tokens) so
+# arch22 stays on the contiguous batched invalidation kernel instead of falling
+# back to the 3D-grid masked-store invalidate_kernel (~990 ms/step on A3).
+_BATCH_INVALIDATE_MAX_WRITES = 512
 _BATCH_INVALIDATE_TILE = 2048
 
 
