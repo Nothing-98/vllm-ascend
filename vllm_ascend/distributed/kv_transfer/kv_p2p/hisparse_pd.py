@@ -19,7 +19,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, _uses_memfabric
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTPTransferMetadata,
@@ -27,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
+    MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
     _MemFabricPullWorker,
 )
@@ -422,6 +423,18 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
         return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=self._qsa)
 
 
+class _HiSparseMooncakePDWorker(_HiSparseDestinationCaches, MooncakePullConnectorWorker):
+    """HiSparse P/D Pull worker over the standard Mooncake TransferEngine (e.g. A3 RDMA/HCCS)."""
+
+    def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig, *, qsa: bool) -> None:
+        self._qsa = qsa
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+
+    def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
+        self._set_host_handshake_layout()
+        return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=self._qsa)
+
+
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
@@ -680,7 +693,11 @@ class _HiSparseMooncakePullConnector(MooncakePullConnector):
             return None
         return super().get_required_kvcache_layout(vllm_config)
 
-    def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> _HiSparsePDWorker:
+    def _create_worker(
+        self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    ) -> _HiSparsePDWorker | _HiSparseMooncakePDWorker:
         qsa = is_qsa_hisparse_enabled(vllm_config)
         validate_hisparse_pd_config(self.kv_transfer_config, kv_cache_config, qsa=qsa)
-        return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config, qsa=qsa)
+        if _uses_memfabric(self.kv_transfer_config):
+            return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config, qsa=qsa)
+        return _HiSparseMooncakePDWorker(vllm_config, str(self.engine_id), kv_cache_config, qsa=qsa)

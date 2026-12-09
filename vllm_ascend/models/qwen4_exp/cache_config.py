@@ -622,11 +622,11 @@ def _private_page_bytes(owner: CacheOwner) -> int:
 
 
 def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
-    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
+    """Return whether HiSparse is enabled for Qwen4Exp / Qwen4MoE."""
     if vllm_config.attention_config.hisparse_config is None:
         return False
     model_config = vllm_config.model_config
-    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+    return model_config is not None and model_config.hf_config.model_type in ("qwen4_exp", "qwen4_moe")
 
 
 def get_qwen4_exp_pool_bytes_per_block(

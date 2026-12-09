@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentio
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+    _HiSparseMooncakePDWorker,
     _HiSparseMooncakePullConnector,
     _HiSparsePDWorker,
     _HiSparsePullThread,
@@ -432,18 +433,28 @@ def test_qsa_hisparse_pull_leaves_decode_layout_to_attention_backend():
 
 
 @pytest.mark.parametrize("tp_size,dp_size", [(1, 4), (2, 2), (4, 1)])
-def test_qsa_hisparse_pull_creates_worker_for_configured_tp(qsa_pd_groups, tp_size, dp_size):
+@pytest.mark.parametrize("transfer_backend", ["memfabric", "mooncake"])
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe"])
+def test_qsa_hisparse_pull_creates_worker_for_configured_tp(
+    qsa_pd_groups, tp_size, dp_size, transfer_backend, model_type
+):
     connector = _HiSparseMooncakePullConnector.__new__(_HiSparseMooncakePullConnector)
     connector.engine_id = "consumer"
-    connector.kv_transfer_config = NS(is_kv_consumer=True)
+    extra = {"transfer_backend": "memfabric"} if transfer_backend == "memfabric" else {}
+    connector.kv_transfer_config = NS(
+        is_kv_consumer=True,
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config=extra,
+    )
     config = NS(
-        model_config=QSA_MODEL,
+        model_config=NS(hf_config=NS(model_type=model_type), use_mla=False),
         attention_config=NS(hisparse_config=object()),
         parallel_config=NS(tensor_parallel_size=tp_size, data_parallel_size=dp_size),
     )
     cache = NS(kv_cache_groups=qsa_pd_groups, hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
-    with patch.object(_HiSparsePDWorker, "__init__", return_value=None):
-        assert isinstance(connector._create_worker(config, cache), _HiSparsePDWorker)
+    expected_cls = _HiSparsePDWorker if transfer_backend == "memfabric" else _HiSparseMooncakePDWorker
+    with patch.object(expected_cls, "__init__", return_value=None):
+        assert isinstance(connector._create_worker(config, cache), expected_cls)
 
 
 @pytest.mark.parametrize(

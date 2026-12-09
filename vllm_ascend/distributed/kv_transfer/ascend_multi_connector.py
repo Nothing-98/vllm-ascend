@@ -82,7 +82,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 if child_transfer.kv_connector == "MooncakePullConnector":
                     continue
                 extra_config = child_transfer.kv_connector_extra_config or {}
-                use_hisparse = has_hisparse and extra_config.get("transfer_backend") == "memfabric"
+                from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
+
+                use_hisparse = has_hisparse and (
+                    extra_config.get("transfer_backend") == "memfabric" or is_qsa_hisparse_enabled(vllm_config)
+                )
                 children[index] = (
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,
