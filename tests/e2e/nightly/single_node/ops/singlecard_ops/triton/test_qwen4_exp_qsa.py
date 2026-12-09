@@ -7,9 +7,15 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.gbsa import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    qsa_gbsa_attention,
+)
+from vllm_ascend.models.qwen4_exp.hisparse import _attend_resolved_rows, _expand_decode_indices
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices, pack_qsa_group_indices_npu
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
@@ -148,6 +154,82 @@ def test_qsa_pack_rejects_incomplete_kv_store(missing):
         torch.testing.assert_close(actual, before, rtol=0, atol=0)
 
 
+@torch.inference_mode()
+def test_qsa_expand_decode_indices_replays_into_resolver_buffer() -> None:
+    token_topk = 2048
+    groups = token_topk // GBSA_COMPRESS_RATIO
+    width = token_topk + GBSA_RESIDUAL_TOKENS
+    selected = torch.zeros((4, width), dtype=torch.int32, device="npu")
+    compact = selected[:, : groups + GBSA_RESIDUAL_TOKENS]
+    storage = torch.full((5, width), -7, dtype=torch.int32, device="npu")
+    out = storage[:4]
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
+
+    live = torch.arange(groups + GBSA_RESIDUAL_TOKENS, dtype=torch.int32).repeat(4, 1)
+    live[0, 1:groups:2] = -1
+    live[1] = -1
+    live[2, groups:] = torch.tensor([token_topk, token_topk + 1, -1])
+    live[3, groups:] = -1
+    compact.copy_(live)
+    graph.replay()
+
+    torch.testing.assert_close(out.cpu(), _expand_decode_indices(live), rtol=0, atol=0)
+    torch.testing.assert_close(storage[-1].cpu(), torch.full((width,), -7, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+@torch.inference_mode()
+def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
+    page = GBSA_PAGE_SIZE
+    width = 2048 + GBSA_RESIDUAL_TOKENS
+    dim = 256
+    generator = torch.Generator().manual_seed(23997)
+    cache = torch.randn(2, page + 1, num_kv_heads, 2 * dim, dtype=torch.bfloat16, generator=generator)
+    cache[0, 0] = float("nan")  # The reserved row cannot be used as padding.
+    packed = cache.flatten(2).npu()[:, :page]
+    query = torch.randn(2, num_kv_heads * 6, dim, dtype=torch.bfloat16, generator=generator)
+    q = query.npu()
+    output = torch.empty_like(q)
+    physical = torch.full((2, width), -1, device="npu", dtype=torch.int32)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        _attend_resolved_rows(q, packed, physical, num_kv_heads, output, compact_rows=True)
+
+    # Exercise duplicate rows, a page gap, an empty row, and the full top-k plus tail.
+    full = (torch.arange(width) % page + page + 1).tolist()
+    for selections in (([page + 1, 2, page + 1, 4, page + 2], []), ([1], full)):
+        ids = torch.full((2, width), -1, dtype=torch.int32)
+        resident_ids = torch.full_like(ids, -1)
+        expected = torch.zeros_like(query, dtype=torch.float32)
+        for row, selected in enumerate(selections):
+            if len(selected) < width // 2:
+                # Scatter a short selection around holes and an out-of-range ID.
+                resident_ids[row, 1] = cache.shape[0] * cache.shape[1]
+                resident_ids[row, : 2 * len(selected) : 2] = torch.tensor(selected, dtype=torch.int32)
+            else:
+                resident_ids[row] = torch.tensor(selected[::-1], dtype=torch.int32)
+            if selected:
+                ids[row, : len(selected)] = torch.tensor(selected)
+                k, v = cache.flatten(0, 1)[selected].float().transpose(0, 1).chunk(2, dim=-1)
+                expected[row] = torch.nn.functional.scaled_dot_product_attention(
+                    query[row, :, None].float(), k, v, enable_gqa=True
+                ).squeeze(1)
+        physical.copy_(ids)
+        graph.replay()
+        torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
+
+        _attend_resolved_rows(q, packed, resident_ids.npu(), num_kv_heads, output)
+        torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
+
+
 @requires_a3
 @torch.inference_mode()
 def test_qsa_gbsa_preparation_ragged_noncontiguous_table() -> None:
@@ -180,7 +262,6 @@ GBSA_ROWS = 2
 GBSA_NUM_Q_HEADS = 4
 GBSA_NUM_KV_HEADS = 2
 GBSA_HEAD_DIM = 128
-GBSA_PAGE_SIZE = 128
 GBSA_BF16_ATOL = 2**-6
 GBSA_BF16_RTOL = 2**-6
 GBSA_BF16_MAX_ABS_ERROR = 1.0
