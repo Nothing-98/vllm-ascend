@@ -490,7 +490,11 @@ private:
                 PipeBarrier<PIPE_V>();
                 Adds(norm_reductions, norm_reductions, norm_eps_, 64);
                 PipeBarrier<PIPE_V>();
-                Rsqrt(norm_reductions, norm_reductions, 64);
+                // Match the FP32 inverse standard deviation used by the standalone RMSNorm.
+                Sqrt(norm_reductions, norm_reductions, 64);
+                Duplicate(norm_rstd_blocks, 1.0f, 64);
+                PipeBarrier<PIPE_V>();
+                Div(norm_reductions, norm_rstd_blocks, norm_reductions, 64);
                 PipeBarrier<PIPE_V>();
                 Gather(norm_rstd_values, norm_reductions, norm_rstd_offsets, uint32_t(0), 8);
                 PipeBarrier<PIPE_V>();
