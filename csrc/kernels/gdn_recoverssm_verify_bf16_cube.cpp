@@ -21,6 +21,7 @@
 
 namespace {
 
+constexpr int32_t kCubeCores = 24;
 constexpr int32_t kCubeDepth = 2;
 constexpr float kCubeInvSqrt128 = 0x1.6a09e6p-4f;
 
@@ -119,7 +120,7 @@ private:
 
         const int32_t core = GetBlockIdx();
         const int32_t active_jobs = slots_.GetValue(0) * num_k_heads_;
-        const int32_t active_waves = (active_jobs + 23) / 24;
+        const int32_t active_waves = (active_jobs + kCubeCores - 1) / kCubeCores;
 
         if (active_jobs > 0) {
             InitConstValue(qk_l1, {1, 8, 0, static_cast<bfloat16_t>(0.0f)});
@@ -139,7 +140,7 @@ private:
         }
 
         for (int32_t wave = 0; wave < active_waves; ++wave) {
-            const int32_t job = wave * 24 + core;
+            const int32_t job = wave * kCubeCores + core;
             if (job >= active_jobs) {
                 continue;
             }
@@ -154,13 +155,13 @@ private:
                     auto dst = state_l1[0];
                     LoadToL1(dst, state_[(static_cast<int64_t>(base) + (job % num_k_heads_) * kStateN) * 128], kStateN, kStateN);
                 }
-                LoadToL1(qk_l1, packed_[job * 1024], 8, 16);
+                LoadToL1(qk_l1, packed_[job * gdn_recoverssm::kPackedElems], 8, 16);
             }
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
 
-            if (prefetch_state_ && job + 24 < active_jobs) {
-                const int32_t next_job = job + 24;
+            if (prefetch_state_ && job + kCubeCores < active_jobs) {
+                const int32_t next_job = job + kCubeCores;
                 const int32_t next_row = next_job / num_k_heads_;
                 const int32_t next_head = next_job % num_k_heads_;
                 const int32_t next_raw = slots_.GetValue((1 + next_row) * 4);
@@ -233,7 +234,7 @@ private:
         }
 
         for (int32_t tail = 0; tail < kCubeDepth; ++tail) {
-            if (core + 24 * tail < active_jobs) {
+            if (core + kCubeCores * tail < active_jobs) {
                 CrossCoreWaitFlag(6);
             }
         }
@@ -243,19 +244,19 @@ private:
     __aicore__ inline void ProcessVec()
     {
         using namespace AscendC;
-        using gdn_recoverssm::AllocUb;
+        using namespace gdn_recoverssm;
 
         uint32_t off = 0;
         auto proj = AllocUb<float>(ub_, 8 * 256, off);
         auto gram = AllocUb<float>(ub_, 256, off);
-        auto gates = AllocUb<float>(ub_, 48, off);
+        auto gates = AllocUb<float>(ub_, kGateElems, off);
         auto keys = AllocUb<bfloat16_t>(ub_, 512, off);
         auto values_bf16 = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
         auto values = AllocUb<float>(ub_, 4 * 256, off);
         auto pred = AllocUb<float>(ub_, 128, off);
         auto result = AllocUb<float>(ub_, 128, off);
         auto outputs = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
-        auto records = AllocUb<float>(ub_, 2 * 4 * 264, off);
+        auto records = AllocUb<float>(ub_, 2 * kHeadUbPitch, off);
 
         LocalTensor<bfloat16_t> norm_z, norm_weight_bf;
         LocalTensor<float> norm_weight_fp, norm_x, norm_gate, norm_exp, norm_square, norm_reductions,
@@ -306,7 +307,7 @@ private:
         const int32_t sid = GetSubBlockIdx();
         const int32_t active_jobs = slots_.GetValue(0) * num_k_heads_;
 
-        for (int32_t wave = 0, job = group; job < active_jobs; ++wave, job += 24) {
+        for (int32_t wave = 0, job = group; job < active_jobs; ++wave, job += kCubeCores) {
             int32_t first = 0;
             int32_t owned = 0;
             if constexpr (kGqaRatio == 2) {
@@ -330,12 +331,12 @@ private:
             if (active) {
                 DataCopyPad(
                     gates,
-                    gate_[static_cast<int64_t>(job) * 48],
-                    DataCopyExtParams{1, 48 * sizeof(float), 0, 0, 0},
+                    gate_[static_cast<int64_t>(job) * kGateElems],
+                    DataCopyExtParams{1, kGateElems * sizeof(float), 0, 0, 0},
                     DataCopyPadExtParams<float>{false, 0, 0, 0});
                 DataCopyPad(
                     keys,
-                    packed_[static_cast<int64_t>(job) * 1024],
+                    packed_[static_cast<int64_t>(job) * kPackedElems],
                     DataCopyExtParams{1, static_cast<uint32_t>(count * 128 * sizeof(bfloat16_t)), 0, 0, 0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
                 DataCopyPad(
@@ -389,7 +390,7 @@ private:
                     for (int32_t t = 0; t < count; ++t) {
                         decay[t] = gates.GetValue(t * 4 + lane);
                         beta[t] = gates.GetValue(16 + t * 4 + lane);
-                        records.SetValue(h * 1056 + t * 264 + 256, decay[t]);
+                        records.SetValue(h * kHeadUbPitch + t * kRecordUbPitch + kDecayOffset, decay[t]);
                     }
                     SetFlag<HardEvent::S_V>(0);
                     WaitFlag<HardEvent::S_V>(0);
@@ -405,12 +406,12 @@ private:
                             for (int32_t k = j + 1; k <= t; ++k) {
                                 weight *= decay[k];
                             }
-                            auto previous = records[h * 1056 + j * 264];
+                            auto previous = records[h * kHeadUbPitch + j * kRecordUbPitch];
                             Axpy(pred, previous, weight * gram.GetValue(j * 16 + t) * kn[j] * kn[t], 128);
                             Axpy(result, previous, weight * gram.GetValue(j * 16 + t + 4) * kn[j] * qn[t], 128);
                             PipeBarrier<PIPE_V>();
                         }
-                        auto c = records[h * 1056 + t * 264];
+                        auto c = records[h * kHeadUbPitch + t * kRecordUbPitch];
                         Sub(c, values[t * width + h * 128], pred, 128);
                         PipeBarrier<PIPE_V>();
                         Muls(c, c, beta[t], 128);
@@ -429,15 +430,15 @@ private:
                 PipeBarrier<PIPE_ALL>();
                 if (count == 4) {
                     DataCopyPad(
-                        replay_[static_cast<int64_t>(page) * replay_stride_ + head * 1028],
+                        replay_[static_cast<int64_t>(page) * replay_stride_ + head * kHeadGmPitch],
                         records,
-                        DataCopyExtParams{static_cast<uint16_t>(owned * 4), 257 * sizeof(float), 0, 0, 0});
+                        DataCopyExtParams{static_cast<uint16_t>(owned * 4), kRecordGmPitch * sizeof(float), 0, 0, 0});
                 } else {
                     for (int32_t h = 0; h < owned; ++h) {
                         DataCopyPad(
-                            replay_[static_cast<int64_t>(page) * replay_stride_ + (head + h) * 1028],
-                            records[h * 1056],
-                            DataCopyExtParams{static_cast<uint16_t>(count), 257 * sizeof(float), 0, 0, 0});
+                            replay_[static_cast<int64_t>(page) * replay_stride_ + (head + h) * kHeadGmPitch],
+                            records[h * kHeadUbPitch],
+                            DataCopyExtParams{static_cast<uint16_t>(count), kRecordGmPitch * sizeof(float), 0, 0, 0});
                     }
                 }
             } else {
@@ -589,12 +590,12 @@ extern void gdn_recoverssm_verify_bf16_cube_impl(
 {
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     if (gqa_ratio == 2) {
-        gdn_recoverssm_verify_bf16_cube_gqa2_kernel<<<24u, nullptr, stream>>>(
+        gdn_recoverssm_verify_bf16_cube_gqa2_kernel<<<kCubeCores, nullptr, stream>>>(
             state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
             pages, replay_stride, value_stride, norm_eps, num_k_heads,
             prefetch_state ? 1 : 0, norm_mode, norm_weight_fp32 ? 1 : 0);
     } else {
-        gdn_recoverssm_verify_bf16_cube_gqa3_kernel<<<24u, nullptr, stream>>>(
+        gdn_recoverssm_verify_bf16_cube_gqa3_kernel<<<kCubeCores, nullptr, stream>>>(
             state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
             pages, replay_stride, value_stride, norm_eps, num_k_heads,
             prefetch_state ? 1 : 0, norm_mode, norm_weight_fp32 ? 1 : 0);

@@ -58,6 +58,11 @@ void bgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_
 
 void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
 
+void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
+                      int64_t) {}
+#endif
+
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 void gdn_recoverssm_compact_meta(
     at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
@@ -82,9 +87,6 @@ void gdn_recoverssm_commit_bf16_meta(
     at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     int64_t, int64_t, int64_t, int64_t, bool) {}
-
-void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
-                      int64_t) {}
 #endif
 
 void device_print_meta(c10::string_view msg)

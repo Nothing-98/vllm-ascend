@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-#include "kernel_operator.h"
+#include "gdn_recoverssm_common.h"
 #include "types.h"
 
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 class GdnRecoverSSMStepMetaKernel {
 public:
-    __aicore__ inline GdnRecoverSSMStepMetaKernel() = default;
+    static constexpr int32_t kMetaElems = (2 * gdn_recoverssm::kMaxRows + 1) * gdn_recoverssm::kMetaWidth;
 
     __aicore__ inline void Init(
         GM_ADDR starts_gm,
@@ -44,14 +44,14 @@ public:
         starts_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(starts_gm));
         slots_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(slots_gm));
         meta_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(meta_gm));
-        pipe_.InitBuffer(ub_, 2052 * sizeof(int32_t));
+        pipe_.InitBuffer(ub_, kMetaElems * sizeof(int32_t));
     }
 
     __aicore__ inline void Process()
     {
         using namespace AscendC;
-        auto meta_ub = ub_.GetWithOffset<int32_t>(2052, 0);
-        const int32_t clamped_rows = rows_ < 256 ? rows_ : 256;
+        auto meta_ub = ub_.GetWithOffset<int32_t>(kMetaElems, 0);
+        const int32_t clamped_rows = rows_ < gdn_recoverssm::kMaxRows ? rows_ : gdn_recoverssm::kMaxRows;
         int32_t total = 0;
 
         for (int32_t row = 0; row < clamped_rows; ++row) {
@@ -100,8 +100,6 @@ private:
 
 class GdnRecoverSSMPackVerifyKernel {
 public:
-    __aicore__ inline GdnRecoverSSMPackVerifyKernel() = default;
-
     __aicore__ inline void Init(
         GM_ADDR q_gm, GM_ADDR k_gm, GM_ADDR a_gm, GM_ADDR b_gm,
         GM_ADDR alog_gm, GM_ADDR bias_gm, GM_ADDR meta_gm, GM_ADDR packed_gm, GM_ADDR gates_gm,
@@ -139,21 +137,23 @@ public:
     {
         using namespace AscendC;
 
-        auto qk_bf = ub_.GetWithOffset<bfloat16_t>(1024, 0);
-        auto qk_fp = ub_.GetWithOffset<float>(1024, 2048);
-        auto reduce_tmp = ub_.GetWithOffset<float>(128, 6144);
-        auto norm_tmp = ub_.GetWithOffset<float>(64, 6656);
-        auto ab_bf = ub_.GetWithOffset<bfloat16_t>(128, 6912);
-        auto ab_fp = ub_.GetWithOffset<float>(128, 7168);
-        auto a_vec = ub_.GetWithOffset<float>(16, 7680);
-        auto b_vec = ub_.GetWithOffset<float>(16, 7744);
-        auto alog_vec = ub_.GetWithOffset<float>(16, 7808);
-        auto bias_vec = ub_.GetWithOffset<float>(16, 7872);
-        auto x_vec = ub_.GetWithOffset<float>(16, 7936);
-        auto sp_vec = ub_.GetWithOffset<float>(16, 8000);
-        auto gates_ub = ub_.GetWithOffset<float>(48, 8064);
-        auto alog_ub = ub_.GetWithOffset<float>(32, 8256);
-        auto bias_ub = ub_.GetWithOffset<float>(32, 8384);
+        using namespace gdn_recoverssm;
+        uint32_t offset = 0;
+        auto qk_bf = AllocUb<bfloat16_t>(ub_, kPackedElems, offset);
+        auto qk_fp = AllocUb<float>(ub_, kPackedElems, offset);
+        auto reduce_tmp = AllocUb<float>(ub_, 128, offset);
+        auto norm_tmp = AllocUb<float>(ub_, 64, offset);
+        auto ab_bf = AllocUb<bfloat16_t>(ub_, 128, offset);
+        auto ab_fp = AllocUb<float>(ub_, 128, offset);
+        auto a_vec = AllocUb<float>(ub_, 16, offset);
+        auto b_vec = AllocUb<float>(ub_, 16, offset);
+        auto alog_vec = AllocUb<float>(ub_, 16, offset);
+        auto bias_vec = AllocUb<float>(ub_, 16, offset);
+        auto x_vec = AllocUb<float>(ub_, 16, offset);
+        auto sp_vec = AllocUb<float>(ub_, 16, offset);
+        auto gates_ub = AllocUb<float>(ub_, kGateElems, offset);
+        auto alog_ub = AllocUb<float>(ub_, 32, offset);
+        auto bias_ub = AllocUb<float>(ub_, 32, offset);
 
         const int32_t vid = GetBlockIdx();
         const int32_t block_num = GetBlockNum();
@@ -211,32 +211,14 @@ public:
             const int32_t end = meta_.GetValue(m_off + 3);
             const int32_t count = end - begin;
 
-            Duplicate(qk_bf, static_cast<bfloat16_t>(0.0f), 1024);
+            Duplicate(qk_bf, static_cast<bfloat16_t>(0.0f), kPackedElems);
             Duplicate(ab_bf, static_cast<bfloat16_t>(0.0f), 128);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(0);
             WaitFlag<HardEvent::V_MTE2>(0);
 
-            DataCopyPad(
-                qk_bf[0],
-                k_[static_cast<int64_t>(begin) * k_stride_ + head * 128],
-                DataCopyExtParams{
-                    static_cast<uint16_t>(count),
-                    static_cast<uint32_t>(128 * sizeof(bfloat16_t)),
-                    static_cast<uint32_t>((k_stride_ - 128) * sizeof(bfloat16_t)),
-                    0,
-                    0},
-                DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-            DataCopyPad(
-                qk_bf[512],
-                q_[static_cast<int64_t>(begin) * q_stride_ + head * 128],
-                DataCopyExtParams{
-                    static_cast<uint16_t>(count),
-                    static_cast<uint32_t>(128 * sizeof(bfloat16_t)),
-                    static_cast<uint32_t>((q_stride_ - 128) * sizeof(bfloat16_t)),
-                    0,
-                    0},
-                DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            LoadHead(qk_bf, k_, begin, head, count, k_stride_);
+            LoadHead(qk_bf[kPackedElems / 2], q_, begin, head, count, q_stride_);
             for (int32_t t = 0; t < count; ++t) {
                 DataCopyPad(
                     ab_bf[t * 16],
@@ -252,16 +234,16 @@ public:
             SetFlag<HardEvent::MTE2_MTE3>(0);
             WaitFlag<HardEvent::MTE2_MTE3>(0);
             DataCopyPad(
-                packed_[static_cast<int64_t>(job) * 1024],
+                packed_[static_cast<int64_t>(job) * kPackedElems],
                 qk_bf,
-                DataCopyExtParams{1, 1024 * sizeof(bfloat16_t), 0, 0, 0});
+                DataCopyExtParams{1, kPackedElems * sizeof(bfloat16_t), 0, 0, 0});
 
             SetFlag<HardEvent::MTE2_V>(0);
             WaitFlag<HardEvent::MTE2_V>(0);
-            Cast(qk_fp, qk_bf, RoundMode::CAST_NONE, 1024);
+            Cast(qk_fp, qk_bf, RoundMode::CAST_NONE, kPackedElems);
             Cast(ab_fp, ab_bf, RoundMode::CAST_NONE, 128);
             PipeBarrier<PIPE_V>();
-            Mul(qk_fp, qk_fp, qk_fp, 1024);
+            Mul(qk_fp, qk_fp, qk_fp, kPackedElems);
             PipeBarrier<PIPE_V>();
             for (int32_t p = 0; p < 8; ++p) {
                 ReduceSum(norm_tmp[p * 8], qk_fp[p * 128], reduce_tmp, 128);
@@ -327,14 +309,24 @@ public:
             SetFlag<HardEvent::S_MTE3>(0);
             WaitFlag<HardEvent::S_MTE3>(0);
             DataCopyPad(
-                gates_[static_cast<int64_t>(job) * 48],
+                gates_[static_cast<int64_t>(job) * kGateElems],
                 gates_ub,
-                DataCopyExtParams{1, 48 * sizeof(float), 0, 0, 0});
+                DataCopyExtParams{1, kGateElems * sizeof(float), 0, 0, 0});
             PipeBarrier<PIPE_ALL>();
         }
     }
 
 private:
+    __aicore__ inline void LoadHead(AscendC::LocalTensor<bfloat16_t> dst, AscendC::GlobalTensor<bfloat16_t> src,
+                                    int32_t begin, int32_t head, int32_t count, int32_t stride)
+    {
+        using gdn_recoverssm::kHeadDim;
+        AscendC::DataCopyPad(dst, src[static_cast<int64_t>(begin) * stride + head * kHeadDim],
+            AscendC::DataCopyExtParams{static_cast<uint16_t>(count), kHeadDim * sizeof(bfloat16_t),
+                static_cast<uint32_t>((stride - kHeadDim) * sizeof(bfloat16_t)), 0, 0},
+            AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+    }
+
     AscendC::TPipe pipe_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_;
     AscendC::GlobalTensor<bfloat16_t> q_, k_, a_, b_, alog_bf_, bias_bf_, packed_;

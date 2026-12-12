@@ -723,6 +723,34 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     });
     cmd.Run();
 }
+#endif
+
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+namespace {
+constexpr int64_t kRecoverSSMMaxRows = 256;
+constexpr int64_t kRecoverSSMMaxHeads = 32;
+constexpr uint32_t kRecoverSSMVectorCores = 48;
+
+void CheckRecoverSSMHeads(int64_t heads, int64_t ratio)
+{
+    TORCH_CHECK((ratio == 2 || ratio == 3) && heads > 0 && heads <= kRecoverSSMMaxHeads / ratio,
+                "Unsupported RecoverSSM head geometry: hk=", heads, ", gqa=", ratio);
+}
+
+// Resolve pointers before enqueueing so the handler captures only launch arguments.
+template <typename Kernel, typename... Args>
+void LaunchRecoverSSM(const char* name, Kernel kernel, Args... args)
+{
+    auto stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name(name);
+    cmd.SetCustomHandler([=]() -> int {
+        kernel(stream, args...);
+        return 0;
+    });
+    cmd.Run();
+}
+}  // namespace
 
 void gdn_recoverssm_compact(
     at::Tensor &conv_state_ref,
@@ -733,47 +761,24 @@ void gdn_recoverssm_compact(
     int64_t channels, int64_t history, int64_t tile, bool align)
 {
     (void)conv_state_ref;
-    TORCH_CHECK(rows <= 256, "gdn_recoverssm_compact: rows must be <= 256, got ", rows);
+    TORCH_CHECK(rows <= kRecoverSSMMaxRows, "RecoverSSM supports up to ", kRecoverSSMMaxRows, " rows");
     TORCH_CHECK(source.scalar_type() == torch::kInt32 || source.scalar_type() == torch::kInt64,
                 "gdn_recoverssm_compact: source must be int32 or int64");
-    bool index_is_int64 = (source.scalar_type() == torch::kInt64);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_base = base_addr.data_ptr(), *p_bs = block_strides.data_ptr(), *p_ts = token_strides.data_ptr();
-    void *p_src = source.data_ptr(), *p_cnt = counts.data_ptr(), *p_fin = finals.data_ptr();
-    void *p_bnd = boundaries.data_ptr(), *p_len = lengths.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_compact");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_compact_impl(
-            stream, p_base, p_bs, p_ts, p_src, p_cnt, p_fin, p_bnd, p_len,
-            static_cast<int32_t>(rows), static_cast<int32_t>(layers), static_cast<int32_t>(src_stride),
-            static_cast<int32_t>(null_page), static_cast<int32_t>(channels), static_cast<int32_t>(history),
-            static_cast<int32_t>(tile), align, index_is_int64, 48u);
-        return 0;
-    });
-    cmd.Run();
+    LaunchRecoverSSM("gdn_recoverssm_compact", gdn_recoverssm_compact_impl,
+        base_addr.data_ptr(), block_strides.data_ptr(), token_strides.data_ptr(), source.data_ptr(),
+        counts.data_ptr(), finals.data_ptr(), boundaries.data_ptr(), lengths.data_ptr(), rows, layers,
+        src_stride, null_page, channels, history, tile, align, source.scalar_type() == torch::kInt64,
+        kRecoverSSMVectorCores);
 }
 
 void gdn_recoverssm_step_meta(
     const at::Tensor &starts, const at::Tensor &slots, at::Tensor &meta,
     int64_t tokens, int64_t rows, int64_t index_stride, int64_t pages, int64_t page_rows, int64_t write_row_map)
 {
-    TORCH_CHECK(rows <= 256, "gdn_recoverssm_step_meta: rows must be <= 256, got ", rows);
-    TORCH_CHECK(starts.scalar_type() == torch::kInt32 && slots.scalar_type() == torch::kInt32 &&
-                    meta.scalar_type() == torch::kInt32,
-                "gdn_recoverssm_step_meta: starts, slots, and meta must be int32");
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_st = starts.data_ptr(), *p_sl = slots.data_ptr(), *p_mt = meta.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_step_meta");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_step_meta_impl(
-            stream, p_st, p_sl, p_mt, static_cast<int32_t>(tokens), static_cast<int32_t>(rows),
-            static_cast<int32_t>(index_stride), static_cast<int32_t>(pages),
-            static_cast<int32_t>(page_rows), static_cast<int32_t>(write_row_map));
-        return 0;
-    });
-    cmd.Run();
+    TORCH_CHECK(rows <= kRecoverSSMMaxRows, "RecoverSSM supports up to ", kRecoverSSMMaxRows, " rows");
+    LaunchRecoverSSM("gdn_recoverssm_step_meta", gdn_recoverssm_step_meta_impl,
+        starts.data_ptr<int32_t>(), slots.data_ptr<int32_t>(), meta.data_ptr<int32_t>(), tokens, rows,
+        index_stride, pages, page_rows, write_row_map);
 }
 
 void gdn_recoverssm_pack_verify(
@@ -783,27 +788,12 @@ void gdn_recoverssm_pack_verify(
     int64_t q_stride, int64_t k_stride, int64_t a_stride, int64_t b_stride,
     int64_t num_k_heads, int64_t gqa_ratio, bool precomputed_exp)
 {
-    TORCH_CHECK(gqa_ratio == 2 || gqa_ratio == 3, "gdn_recoverssm_pack_verify: gqa_ratio must be 2 or 3, got ", gqa_ratio);
-    TORCH_CHECK(num_k_heads >= 1 && num_k_heads * gqa_ratio <= 32,
-                "gdn_recoverssm_pack_verify: unsupported head count hk=", num_k_heads, ", gqa=", gqa_ratio);
-    bool alog_bf16 = (alog.scalar_type() == torch::kBFloat16);
-    bool bias_bf16 = (bias.scalar_type() == torch::kBFloat16);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_q = q.data_ptr(), *p_k = k.data_ptr(), *p_a = a.data_ptr(), *p_b = b.data_ptr();
-    void *p_al = alog.data_ptr(), *p_bi = bias.data_ptr(), *p_mt = meta.data_ptr();
-    void *p_pk = packed.data_ptr(), *p_gt = gates.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_pack_verify");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_pack_verify_impl(
-            stream, p_q, p_k, p_a, p_b, p_al, p_bi, p_mt, p_pk, p_gt,
-            static_cast<int32_t>(q_stride), static_cast<int32_t>(k_stride),
-            static_cast<int32_t>(a_stride), static_cast<int32_t>(b_stride),
-            static_cast<int32_t>(num_k_heads), static_cast<int32_t>(gqa_ratio),
-            precomputed_exp, alog_bf16, bias_bf16, 48u);
-        return 0;
-    });
-    cmd.Run();
+    CheckRecoverSSMHeads(num_k_heads, gqa_ratio);
+    LaunchRecoverSSM("gdn_recoverssm_pack_verify", gdn_recoverssm_pack_verify_impl,
+        q.data_ptr(), k.data_ptr(), a.data_ptr(), b.data_ptr(), alog.data_ptr(), bias.data_ptr(),
+        meta.data_ptr(), packed.data_ptr(), gates.data_ptr(), q_stride, k_stride, a_stride, b_stride,
+        num_k_heads, gqa_ratio, precomputed_exp, alog.scalar_type() == torch::kBFloat16,
+        bias.scalar_type() == torch::kBFloat16, kRecoverSSMVectorCores);
 }
 
 void gdn_recoverssm_verify_bf16_cube(
@@ -813,25 +803,12 @@ void gdn_recoverssm_verify_bf16_cube(
     int64_t pages, int64_t replay_stride, int64_t value_stride, double norm_eps,
     int64_t num_k_heads, int64_t gqa_ratio, bool prefetch_state, int64_t norm_mode)
 {
-    TORCH_CHECK(gqa_ratio == 2 || gqa_ratio == 3, "gdn_recoverssm_verify_bf16_cube: gqa_ratio must be 2 or 3, got ", gqa_ratio);
-    TORCH_CHECK(num_k_heads >= 1 && num_k_heads * gqa_ratio <= 32,
-                "gdn_recoverssm_verify_bf16_cube: unsupported head count hk=", num_k_heads, ", gqa=", gqa_ratio);
-    bool norm_weight_fp32 = (norm_w.scalar_type() == torch::kFloat32);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_st = state.data_ptr(), *p_sl = slots.data_ptr(), *p_pk = packed.data_ptr(), *p_gt = gate.data_ptr();
-    void *p_yw = yws.data_ptr(), *p_gw = gws.data_ptr(), *p_v = v.data_ptr(), *p_rp = replay.data_ptr();
-    void *p_o = output.data_ptr(), *p_nz = norm_z.data_ptr(), *p_nw = norm_w.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_verify_bf16_cube");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_verify_bf16_cube_impl(
-            stream, p_st, p_sl, p_pk, p_gt, p_yw, p_gw, p_v, p_rp, p_o, p_nz, p_nw,
-            static_cast<int32_t>(pages), replay_stride, static_cast<int32_t>(value_stride),
-            static_cast<float>(norm_eps), static_cast<int32_t>(num_k_heads), static_cast<int32_t>(gqa_ratio),
-            prefetch_state, static_cast<int32_t>(norm_mode), norm_weight_fp32);
-        return 0;
-    });
-    cmd.Run();
+    CheckRecoverSSMHeads(num_k_heads, gqa_ratio);
+    LaunchRecoverSSM("gdn_recoverssm_verify_bf16_cube", gdn_recoverssm_verify_bf16_cube_impl,
+        state.data_ptr(), slots.data_ptr(), packed.data_ptr(), gate.data_ptr(), yws.data_ptr(), gws.data_ptr(),
+        v.data_ptr(), replay.data_ptr(), output.data_ptr(), norm_z.data_ptr(), norm_w.data_ptr(), pages,
+        replay_stride, value_stride, static_cast<float>(norm_eps), num_k_heads, gqa_ratio, prefetch_state,
+        norm_mode, norm_w.scalar_type() == torch::kFloat32);
 }
 
 void gdn_recoverssm_commit_bf16(
@@ -841,26 +818,12 @@ void gdn_recoverssm_commit_bf16(
 {
     (void)state;
     (void)replay;
-    TORCH_CHECK(rows <= 256, "gdn_recoverssm_commit_bf16: rows must be <= 256, got ", rows);
-    TORCH_CHECK(num_v_heads >= 1 && num_v_heads <= 32,
-                "gdn_recoverssm_commit_bf16: num_v_heads must be in [1, 32], got ", num_v_heads);
-    TORCH_CHECK(src.scalar_type() == torch::kInt32 && counts.scalar_type() == torch::kInt32 &&
-                    finals.scalar_type() == torch::kInt32 && bounds.scalar_type() == torch::kInt32 &&
-                    prefixes.scalar_type() == torch::kInt32,
-                "gdn_recoverssm_commit_bf16: index/metadata tensors must be int32");
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_tb = table.data_ptr(), *p_src = src.data_ptr(), *p_cnt = counts.data_ptr();
-    void *p_fin = finals.data_ptr(), *p_bnd = bounds.data_ptr(), *p_pfx = prefixes.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_commit_bf16");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_commit_bf16_impl(
-            stream, p_tb, p_src, p_cnt, p_fin, p_bnd, p_pfx,
-            static_cast<int32_t>(rows), static_cast<int32_t>(layers), static_cast<int32_t>(src_stride),
-            static_cast<int32_t>(num_v_heads), align);
-        return 0;
-    });
-    cmd.Run();
+    TORCH_CHECK(rows <= kRecoverSSMMaxRows, "RecoverSSM supports up to ", kRecoverSSMMaxRows, " rows");
+    TORCH_CHECK(num_v_heads >= 1 && num_v_heads <= kRecoverSSMMaxHeads,
+                "gdn_recoverssm_commit_bf16: num_v_heads out of range: ", num_v_heads);
+    LaunchRecoverSSM("gdn_recoverssm_commit_bf16", gdn_recoverssm_commit_bf16_impl,
+        table.data_ptr(), src.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), finals.data_ptr<int32_t>(),
+        bounds.data_ptr<int32_t>(), prefixes.data_ptr<int32_t>(), rows, layers, src_stride, num_v_heads, align);
 }
 #endif
 

@@ -11,30 +11,24 @@ import torch
 from vllm_ascend.ops import gdn_recoverssm_ascendc as ops_mod
 
 
-def _make_fake_c_ascend() -> SimpleNamespace:
-    return SimpleNamespace(
-        gdn_recoverssm_compact=MagicMock(),
-        gdn_recoverssm_step_meta=MagicMock(),
-        gdn_recoverssm_pack_verify=MagicMock(),
-        gdn_recoverssm_verify_bf16_cube=MagicMock(),
-        gdn_recoverssm_commit_bf16=MagicMock(),
-    )
+@pytest.fixture
+def fake_ops(monkeypatch):
+    ops = MagicMock()
+    monkeypatch.setattr(torch.ops, "_C_ascend", ops)
+    return ops
 
 
-def test_has_ascendc_recoverssm_ops(monkeypatch):
-    fake = _make_fake_c_ascend()
-    monkeypatch.setattr(torch.ops, "_C_ascend", fake, raising=False)
-    assert ops_mod.has_ascendc_recoverssm_ops() is True
-
-    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(), raising=False)
-    assert ops_mod.has_ascendc_recoverssm_ops() is False
+def test_has_ascendc_recoverssm_ops(fake_ops):
+    assert ops_mod.has_ascendc_recoverssm_ops()
+    del fake_ops.gdn_recoverssm_compact
+    assert not ops_mod.has_ascendc_recoverssm_ops()
 
 
 @pytest.mark.parametrize(
     ("channels", "history", "align", "expected"),
     [
         (2560, 3, False, 2560),
-        (2560, 3, True, 2560),
+        (2560, 20, True, 512),
         (6144, 3, False, 1024),
         (2048, 3, True, 1024),
         (0, 3, False, None),
@@ -46,65 +40,22 @@ def test_select_compact_tile(channels, history, align, expected):
     assert ops_mod.select_compact_tile(channels, history, align) == expected
 
 
-def test_compact_dispatch_and_validation(monkeypatch):
-    fake = _make_fake_c_ascend()
-    monkeypatch.setattr(torch.ops, "_C_ascend", fake, raising=False)
-
-    conv_ref = torch.empty((4, 2560, 7), dtype=torch.bfloat16)
-    base_addrs = torch.zeros((2,), dtype=torch.int64)
-    block_strides = torch.zeros((2,), dtype=torch.int64)
-    dim_strides = torch.ones((2,), dtype=torch.int64)
-    token_strides = torch.full((2,), 2560, dtype=torch.int64)
-    indices = torch.tensor([1, 2], dtype=torch.int32)
-    lens = torch.tensor([4, 3], dtype=torch.int32)
-    finals = torch.tensor([3, 4], dtype=torch.int32)
-    bounds = torch.zeros((2,), dtype=torch.int32)
-    recov = torch.zeros((2,), dtype=torch.int32)
-
-    ops_mod.gdn_recoverssm_compact(
-        conv_ref,
-        base_addrs,
-        block_strides,
-        dim_strides,
-        token_strides,
-        indices,
-        lens,
-        finals,
-        bounds,
-        recov,
-        conv_history_len=3,
-        align_mode=True,
-        dim_stride=1,
-    )
-    fake.gdn_recoverssm_compact.assert_called_once()
-    call_args = fake.gdn_recoverssm_compact.call_args.args
-    assert call_args[0] is conv_ref
-    assert call_args[9:17] == (2, 2, 1, 0, 2560, 3, 2560, True)
-
-    for bad_dim_stride in (None, 2):
+def test_compact_dispatch_and_validation(fake_ops):
+    conv = torch.empty((4, 2560, 7), dtype=torch.bfloat16)
+    addresses, blocks, dims, strides = torch.empty((4, 2), dtype=torch.int64)
+    indices, lengths, finals, bounds, recovery = torch.empty((5, 2), dtype=torch.int32)
+    args = (conv, addresses, blocks, dims, strides, indices, lengths, finals, bounds, recovery)
+    ops_mod.gdn_recoverssm_compact(*args, conv_history_len=3, align_mode=True, dim_stride=1)
+    for stride in (None, 2):
         with pytest.raises(ValueError, match="Unsupported AscendC compact geometry"):
-            ops_mod.gdn_recoverssm_compact(
-                conv_ref,
-                base_addrs,
-                block_strides,
-                dim_strides,
-                token_strides,
-                indices,
-                lens,
-                finals,
-                bounds,
-                recov,
-                conv_history_len=3,
-                align_mode=False,
-                dim_stride=bad_dim_stride,
-            )
+            ops_mod.gdn_recoverssm_compact(*args, conv_history_len=3, align_mode=False, dim_stride=stride)
+    fake_ops.gdn_recoverssm_compact.assert_called_once_with(
+        conv, addresses, blocks, strides, indices, lengths, finals, bounds, recovery, 2, 2, 1, 0, 2560, 3, 2560, True
+    )
 
 
-@pytest.mark.parametrize(("hk", "hv"), [(8, 24), (8, 16), (16, 32)])
-def test_verify_and_commit_bf16_dispatch(monkeypatch, hk, hv):
-    fake = _make_fake_c_ascend()
-    monkeypatch.setattr(torch.ops, "_C_ascend", fake, raising=False)
-
+@pytest.mark.parametrize(("hk", "hv", "shared"), [(8, 24, True), (8, 16, False), (16, 32, True)])
+def test_verify_and_commit_bf16_dispatch(monkeypatch, fake_ops, hk, hv, shared):
     fake_npu = SimpleNamespace(
         current_stream=lambda device: SimpleNamespace(npu_stream=123),
         is_current_stream_capturing=lambda: False,
@@ -118,22 +69,21 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch, hk, hv):
 
     qsl = torch.tensor([0, 4, 8], dtype=torch.int32)
     idx = torch.tensor([1, 2], dtype=torch.int32)
-    state = torch.zeros((4, hv, 128, 128), dtype=torch.bfloat16)
-    replay = torch.zeros((4, hv, 4, 257), dtype=torch.float32)
+    state = torch.empty((4, hv, 128, 128), dtype=torch.bfloat16)
+    replay = torch.empty((4, hv, 4, 257), dtype=torch.float32)
 
-    meta = ops_mod.prepare_verify_step_meta(
-        qsl, idx, pages=4, state_stride=state.stride(0), tokens=tokens
-    )
-    assert meta.shape == (2 * rows + 1, 4)
-    fake.gdn_recoverssm_step_meta.assert_called_once()
+    meta = None
+    if shared:
+        meta = ops_mod.prepare_verify_step_meta(qsl, idx, pages=4, state_stride=state.stride(0), tokens=tokens)
+        assert meta.shape == (2 * rows + 1, 4)
 
     a = torch.zeros((tokens, hv), dtype=torch.bfloat16)
-    b = torch.zeros((tokens, hv), dtype=torch.bfloat16)
+    b = torch.empty_like(a)
     dt_bias = torch.zeros((hv,), dtype=torch.float32)
     q = torch.zeros((1, tokens, hk, 128), dtype=torch.bfloat16)
-    k = torch.zeros((1, tokens, hk, 128), dtype=torch.bfloat16)
+    k = torch.empty_like(q)
     v = torch.zeros((1, tokens, hv, 128), dtype=torch.bfloat16)
-    z = torch.zeros((1, tokens, hv, 128), dtype=torch.bfloat16)
+    z = torch.empty_like(v)
     nw = torch.ones((128,), dtype=torch.bfloat16)
 
     out = ops_mod.gdn_recoverssm_verify_bf16(
@@ -157,13 +107,13 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch, hk, hv):
         step_meta=meta,
     )
     assert out.shape == v.shape
-    fake.gdn_recoverssm_pack_verify.assert_called_once()
-    fake.gdn_recoverssm_verify_bf16_cube.assert_called_once()
+    fake_ops.gdn_recoverssm_step_meta.assert_called_once()
+    assert fake_ops.gdn_recoverssm_step_meta.call_args.args[-1] == int(shared)
+    fake_ops.gdn_recoverssm_pack_verify.assert_called_once()
+    fake_ops.gdn_recoverssm_verify_bf16_cube.assert_called_once()
     # norm_mode == 2 for sigmoid, preceded by (num_k_heads, gqa_ratio, prefetch_state)
-    cube_args = fake.gdn_recoverssm_verify_bf16_cube.call_args.args
-    assert cube_args[-4] == hk
-    assert cube_args[-3] == hv // hk
-    assert cube_args[-1] == 2
+    cube_args = fake_ops.gdn_recoverssm_verify_bf16_cube.call_args.args
+    assert cube_args[-4:] == (hk, hv // hk, False, 2)
 
     table = torch.zeros((2, 2, 4), dtype=torch.int64)
     lens = torch.tensor([4, 3], dtype=torch.int32)
@@ -173,5 +123,5 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch, hk, hv):
     ops_mod.gdn_recoverssm_commit_bf16(
         state, replay, table, idx, lens, finals, bounds, recov, spec_query_len=4, align_mode=True
     )
-    fake.gdn_recoverssm_commit_bf16.assert_called_once()
-    assert fake.gdn_recoverssm_commit_bf16.call_args.args[-2] == hv
+    fake_ops.gdn_recoverssm_commit_bf16.assert_called_once()
+    assert fake_ops.gdn_recoverssm_commit_bf16.call_args.args[-2] == hv

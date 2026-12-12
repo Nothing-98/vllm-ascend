@@ -210,12 +210,12 @@ public:
     }
 
 private:
-    static constexpr int32_t kRows = 256;
-    static constexpr int32_t kCachedLayers = 64;
+    static constexpr int32_t kRows = gdn_recoverssm::kMaxRows;
+    static constexpr int32_t kCachedLayers = gdn_recoverssm::kCachedLayers;
     static constexpr int32_t kTile = 64 * 128;
     static constexpr int32_t kBroadcast = 64 * 8;
     static constexpr int32_t kRecordPitch = gdn_recoverssm::kRecordUbPitch;
-    static constexpr int32_t kRecords = 4 * kRecordPitch;
+    static constexpr int32_t kRecords = gdn_recoverssm::kHeadUbPitch;
 
     struct Tile {
         __gm__ bfloat16_t* state;
@@ -275,7 +275,7 @@ private:
         replay.SetGlobalBuffer(tile.replay);
         DataCopy(input, state[tile.Offset()], kTile);
         DataCopyPad(
-            records, replay[tile.head * 4 * gdn_recoverssm::kRecordGmPitch],
+            records, replay[tile.head * gdn_recoverssm::kHeadGmPitch],
             DataCopyExtParams(static_cast<uint16_t>(tile.n), gdn_recoverssm::kRecordGmPitch * sizeof(float), 0, 0, 0),
             DataCopyPadExtParams<float>(true, 0, 7, 0.0f));
         SetFlag<HardEvent::MTE2_V>(buf);
@@ -288,7 +288,7 @@ private:
         float decay = 1.0f;
         for (int32_t step = n - 1; step >= 0; --step) {
             AscendC::Muls(weighted[step * 128], records[step * kRecordPitch + 128], decay, 128);
-            decay *= records.GetValue(step * kRecordPitch + 256);
+            decay *= records.GetValue(step * kRecordPitch + gdn_recoverssm::kDecayOffset);
         }
         return decay;
     }

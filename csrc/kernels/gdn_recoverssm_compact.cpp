@@ -52,7 +52,8 @@ public:
         lengths_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(lengths_gm));
 
         const uint32_t snap_bytes = static_cast<uint32_t>(history_) * static_cast<uint32_t>(tile_) * sizeof(bfloat16_t);
-        const uint32_t total_ub = (align_ ? 2u : 1u) * snap_bytes + 3u * 64u * sizeof(int64_t) + 256u * sizeof(int32_t);
+        const uint32_t total_ub = (align_ ? 2u : 1u) * snap_bytes +
+            3u * gdn_recoverssm::kCachedLayers * sizeof(int64_t) + gdn_recoverssm::kMaxRows * sizeof(int32_t);
         pipe_.InitBuffer(ub_, total_ub);
     }
 
@@ -68,14 +69,14 @@ public:
         if (align_) {
             edge_snapshot = gdn_recoverssm::AllocUb<bfloat16_t>(ub_, elements, offset);
         }
-        auto base_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
-        auto bstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
-        auto tstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
-        auto active_ub = gdn_recoverssm::AllocUb<int32_t>(ub_, 256, offset);
+        auto base_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, gdn_recoverssm::kCachedLayers, offset);
+        auto bstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, gdn_recoverssm::kCachedLayers, offset);
+        auto tstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, gdn_recoverssm::kCachedLayers, offset);
+        auto active_ub = gdn_recoverssm::AllocUb<int32_t>(ub_, gdn_recoverssm::kMaxRows, offset);
 
         AscendC::GlobalTensor<bfloat16_t> page;
 
-        const bool cache_tables = layers_ > 0 && layers_ <= 64;
+        const bool cache_tables = layers_ > 0 && layers_ <= gdn_recoverssm::kCachedLayers;
         if (cache_tables) {
             const uint32_t bytes = static_cast<uint32_t>(layers_) * sizeof(int64_t);
             const AscendC::DataCopyExtParams tcopy(1, bytes, 0, 0, 0);
@@ -88,7 +89,7 @@ public:
         }
 
         int32_t num_active = 0;
-        const int32_t clamped_rows = rows_ < 256 ? rows_ : 256;
+        const int32_t clamped_rows = rows_ < gdn_recoverssm::kMaxRows ? rows_ : gdn_recoverssm::kMaxRows;
         for (int32_t r = 0; r < clamped_rows; ++r) {
             const int64_t from = ReadSource(r * src_stride_);
             const int32_t n = counts_.GetValue(r);

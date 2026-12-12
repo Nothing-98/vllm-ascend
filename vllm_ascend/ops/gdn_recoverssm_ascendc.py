@@ -8,7 +8,14 @@ from threading import Lock
 import torch
 
 HEAD_DIM = 128
-REPLAY_RECORD_DIM = 257
+REPLAY_RECORD_DIM = 2 * HEAD_DIM + 1  # correction, key, decay
+_SPEC_TOKENS = 4
+_MAX_VALUE_HEADS = 32
+_META_WIDTH = 4
+_GATE_WIDTH = 48  # Three padded groups of 16 floats.
+_CUBE_TILE = 16
+_WORKSPACE_SLOTS = 24 * 2  # Two pipeline slots per A3 Cube core.
+_PREFETCH_JOB_THRESHOLD = 64
 
 _COMPACT_UB_LIMIT_BYTES = 184 * 1024
 _COMPACT_METADATA_BYTES = 3 * 64 * 8 + 256 * 4
@@ -21,8 +28,7 @@ _WS_CACHE: dict[tuple[int | None, int, int, int], tuple[Lock, int, tuple[torch.T
 
 def has_ascendc_recoverssm_ops() -> bool:
     """Return whether the compiled _C_ascend GDN RecoverSSM AscendC ops are available."""
-    ops = getattr(torch.ops, "_C_ascend", None)
-    return ops is not None and hasattr(ops, "gdn_recoverssm_compact")
+    return hasattr(torch.ops._C_ascend, "gdn_recoverssm_compact")
 
 
 def select_compact_tile(channels: int, history: int, align: bool) -> int | None:
@@ -72,14 +78,16 @@ def gdn_recoverssm_compact(
     )
 
 
-def _alloc_bf16_workspace(device: torch.device, rows: int, num_k_heads: int, gqa_ratio: int) -> tuple[torch.Tensor, ...]:
-    jobs = max(rows, 1) * num_k_heads
+def _alloc_bf16_workspace(
+    device: torch.device, rows: int, num_k_heads: int, gqa_ratio: int
+) -> tuple[torch.Tensor, ...]:
+    jobs = rows * num_k_heads
     return (
-        torch.empty((jobs, 8, 128), dtype=torch.bfloat16, device=device),
-        torch.empty((jobs, 48), dtype=torch.float32, device=device),
-        torch.empty((48, 16, gqa_ratio * 128), dtype=torch.float32, device=device),
-        torch.empty((48, 16, 16), dtype=torch.float32, device=device),
-        torch.empty(((rows + 1) * 4,), dtype=torch.int32, device=device),
+        torch.empty((jobs, 2 * _SPEC_TOKENS, HEAD_DIM), dtype=torch.bfloat16, device=device),
+        torch.empty((jobs, _GATE_WIDTH), dtype=torch.float32, device=device),
+        torch.empty((_WORKSPACE_SLOTS, _CUBE_TILE, gqa_ratio * HEAD_DIM), dtype=torch.float32, device=device),
+        torch.empty((_WORKSPACE_SLOTS, _CUBE_TILE, _CUBE_TILE), dtype=torch.float32, device=device),
+        torch.empty(((rows + 1) * _META_WIDTH,), dtype=torch.int32, device=device),
     )
 
 
@@ -105,9 +113,20 @@ def _bf16_workspace(device: torch.device, stream: int, rows: int, num_k_heads: i
 
 def prepare_verify_exp_a_log(a_log: torch.Tensor) -> torch.Tensor:
     """Prepare the layer-owned exp(A_log) constant."""
-    if a_log.ndim != 1 or not (1 <= a_log.shape[0] <= 32) or a_log.dtype not in (torch.float32, torch.bfloat16):
+    valid_dtype = a_log.dtype in (torch.float32, torch.bfloat16)
+    if a_log.ndim != 1 or not 1 <= a_log.numel() <= _MAX_VALUE_HEADS or not valid_dtype:
         raise ValueError(f"Expected 1D log decay constants with 1..32 heads, got shape={tuple(a_log.shape)}")
     return torch.exp(a_log.detach().float()).contiguous()
+
+
+def _write_step_meta(
+    starts: torch.Tensor, indices: torch.Tensor, out: torch.Tensor,
+    tokens: int, pages: int, state_stride: int, *, write_row_map: bool,
+) -> None:
+    torch.ops._C_ascend.gdn_recoverssm_step_meta(
+        starts, indices, out, tokens, indices.numel(), indices.stride(0), pages, state_stride // HEAD_DIM,
+        int(write_row_map),
+    )
 
 
 def prepare_verify_step_meta(
@@ -122,15 +141,12 @@ def prepare_verify_step_meta(
     """Build compacted [2 * rows + 1, 4] step metadata shared across all GDN layers."""
     rows = state_indices.numel()
     if out is None:
-        out = torch.empty((2 * rows + 1, 4), dtype=torch.int32, device=state_indices.device)
+        out = torch.empty((2 * rows + 1, _META_WIDTH), dtype=torch.int32, device=state_indices.device)
     if rows == 0 or tokens == 0:
         out[0, 0].zero_()
-        if rows > 0:
-            out[rows + 1 :, 0].fill_(-1)
+        out[rows + 1 :, 0].fill_(-1)
         return out
-    torch.ops._C_ascend.gdn_recoverssm_step_meta(
-        query_start_loc, state_indices, out, tokens, rows, state_indices.stride(0), pages, state_stride // 128, 1
-    )
+    _write_step_meta(query_start_loc, state_indices, out, tokens, pages, state_stride, write_row_map=True)
     return out
 
 
@@ -161,17 +177,15 @@ def gdn_recoverssm_verify_bf16(
     step_meta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pure AscendC BF16 Verify (step_meta + pack + AIC/AIV cube_pipe + fused gated RMSNorm)."""
-    if spec_query_len != 4 or not use_qk_l2norm_in_kernel or scale not in (None, 128**-0.5):
+    if spec_query_len != _SPEC_TOKENS or not use_qk_l2norm_in_kernel or scale not in (None, HEAD_DIM**-0.5):
         raise ValueError("Unsupported BF16 Verify parameters")
     if softplus_beta != 1.0 or softplus_threshold != 20.0:
         raise ValueError("BF16 Verify requires default softplus parameters")
     rows, tokens = state_indices.numel(), q.shape[1]
     num_k_heads, num_v_heads = q.shape[2], v.shape[2]
     if (
-        num_k_heads < 1
-        or num_v_heads % num_k_heads != 0
-        or num_v_heads > 32
-        or (num_v_heads // num_k_heads) not in (2, 3)
+        not 1 <= num_v_heads <= _MAX_VALUE_HEADS
+        or num_v_heads not in (2 * num_k_heads, 3 * num_k_heads)
         or q.shape[-1] != HEAD_DIM
         or v.shape[-1] != HEAD_DIM
     ):
@@ -192,7 +206,8 @@ def gdn_recoverssm_verify_bf16(
     else:
         if norm_activation not in _NORM_MODE_MAP or norm_weight is None or norm_eps is None:
             raise ValueError("Invalid fused gated RMSNorm arguments")
-        norm_mode, norm_z, norm_w, eps_val = _NORM_MODE_MAP[norm_activation], z.contiguous(), norm_weight, float(norm_eps)
+        norm_mode = _NORM_MODE_MAP[norm_activation]
+        norm_z, norm_w, eps_val = z.contiguous(), norm_weight, float(norm_eps)
 
     stream = torch.npu.current_stream(q.device).npu_stream
     capturing = torch.npu.is_current_stream_capturing()
@@ -200,9 +215,9 @@ def gdn_recoverssm_verify_bf16(
         packed, gates, projection, gram, owned_meta
     ):
         if step_meta is None:
-            torch.ops._C_ascend.gdn_recoverssm_step_meta(
-                query_start_loc, state_indices, owned_meta, tokens, rows,
-                state_indices.stride(0), pages, checkpoint_state.stride(0) // 128, 0,
+            _write_step_meta(
+                query_start_loc, state_indices, owned_meta, tokens, pages, checkpoint_state.stride(0),
+                write_row_map=False,
             )
             meta_tensor = owned_meta
         else:
@@ -214,9 +229,9 @@ def gdn_recoverssm_verify_bf16(
             num_k_heads, gqa_ratio, exp_a_log is not None,
         )
         torch.ops._C_ascend.gdn_recoverssm_verify_bf16_cube(
-            checkpoint_state, meta_tensor[: (rows + 1) * 4], packed, gates, projection, gram, v,
+            checkpoint_state, meta_tensor[: (rows + 1) * _META_WIDTH], packed, gates, projection, gram, v,
             replay_cache, out, norm_z, norm_w, pages, replay_cache.stride(0), v.stride(1),
-            eps_val, num_k_heads, gqa_ratio, rows * num_k_heads > 64, norm_mode,
+            eps_val, num_k_heads, gqa_ratio, rows * num_k_heads > _PREFETCH_JOB_THRESHOLD, norm_mode,
         )
     return out
 
@@ -239,9 +254,9 @@ def gdn_recoverssm_commit_bf16(
     num_v_heads = state.shape[1]
     if (
         state.dtype != torch.bfloat16
-        or spec_query_len != 4
-        or not (1 <= num_v_heads <= 32)
-        or state.shape[2:] != (128, 128)
+        or spec_query_len != _SPEC_TOKENS
+        or not (1 <= num_v_heads <= _MAX_VALUE_HEADS)
+        or state.shape[2:] != (HEAD_DIM, HEAD_DIM)
     ):
         raise ValueError(f"Unexpected BF16 Commit ABI: dtype={state.dtype}, shape={tuple(state.shape)}")
     if rows == 0 or layers == 0:

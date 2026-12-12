@@ -7,8 +7,18 @@
 
 namespace gdn_recoverssm {
 
-constexpr int32_t kRecordGmPitch = 257;
-constexpr int32_t kRecordUbPitch = 264;
+constexpr int32_t kMaxRows = 256;
+constexpr int32_t kCachedLayers = 64;
+constexpr int32_t kHeadDim = 128;
+constexpr int32_t kWindow = 4;
+constexpr int32_t kMetaWidth = 4;  // page, state offset, begin, end
+constexpr int32_t kPackedElems = 2 * kWindow * kHeadDim;
+constexpr int32_t kGateElems = 48;  // decay, beta and Q/K norms, each padded to 16
+constexpr int32_t kDecayOffset = 2 * kHeadDim;
+constexpr int32_t kRecordGmPitch = kDecayOffset + 1;
+constexpr int32_t kRecordUbPitch = (kRecordGmPitch + 7) / 8 * 8;  // 32-byte DMA alignment
+constexpr int32_t kHeadGmPitch = kWindow * kRecordGmPitch;
+constexpr int32_t kHeadUbPitch = kWindow * kRecordUbPitch;
 
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
