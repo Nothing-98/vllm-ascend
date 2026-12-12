@@ -20,6 +20,13 @@
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 namespace {
+using namespace gdn_recoverssm;
+constexpr int32_t kCubeTile = 16;
+constexpr int32_t kCubeTileElems = kCubeTile * kCubeTile;
+constexpr int32_t kMaxOwnedHeads = 2;  // Three GQA heads split 2+1 over the AIV pair.
+constexpr int32_t kValueRows = kWindow * kMaxOwnedHeads;
+constexpr int32_t kValueElems = kValueRows * kHeadDim;
+constexpr int32_t kNormElems = kValueRows * kFloatsPerBlock;
 
 constexpr int32_t kCubeCores = 24;
 constexpr int32_t kCubeDepth = 2;
@@ -28,11 +35,24 @@ constexpr float kCubeInvSqrt128 = 0x1.6a09e6p-4f;
 // norm_mode: 0 = no fused norm, 1 = silu/swish, 2 = sigmoid.
 template <int32_t kGqaRatio>
 class GdnRecoverSSMVerifyBf16CubeKernel {
+    struct UbLayout {
+        alignas(kBlockBytes) float proj[2 * kValueElems], gram[kCubeTileElems], gates[kGateElems];
+        alignas(kBlockBytes) bfloat16_t keys[kWindow * kHeadDim], values_bf16[kValueElems];
+        alignas(kBlockBytes) float values[kValueElems], pred[kHeadDim], result[kHeadDim];
+        alignas(kBlockBytes) bfloat16_t outputs[kValueElems];
+        alignas(kBlockBytes) float records[kMaxOwnedHeads * kHeadUbPitch];
+        alignas(kBlockBytes) bfloat16_t norm_z[kValueElems], norm_weight_bf[kHeadDim];
+        alignas(kBlockBytes) float norm_weight_fp[kHeadDim], norm_x[kValueElems], norm_gate[kValueElems];
+        alignas(kBlockBytes) float norm_exp[kValueElems], norm_square[kValueElems], norm_reductions[kNormElems];
+        alignas(kBlockBytes) uint32_t norm_rstd_offsets[kValueRows];
+        alignas(kBlockBytes) float norm_rstd_values[kValueRows], norm_rstd_blocks[kNormElems];
+        alignas(kBlockBytes) float reduce_tmp[kHeadDim];
+    };
 public:
-    static constexpr int32_t kStateN = kGqaRatio * 128;
-    static constexpr int32_t kStateNBlocks = kStateN / 16;
-    static constexpr uint32_t kStateElems = static_cast<uint32_t>(kStateN) * 128u;
-    static constexpr int64_t kProjWsElems = 16LL * kStateN;
+    static constexpr int32_t kStateN = kGqaRatio * kHeadDim;
+    static constexpr int32_t kStateNBlocks = kStateN / kCubeTile;
+    static constexpr uint32_t kStateElems = static_cast<uint32_t>(kStateN) * kHeadDim;
+    static constexpr int64_t kProjWsElems = kCubeTile * kStateN;
 
     __aicore__ inline GdnRecoverSSMVerifyBf16CubeKernel() = default;
 
@@ -49,7 +69,7 @@ public:
         norm_eps_ = norm_eps;
         num_k_heads_ = num_k_heads;
         num_v_heads_ = num_k_heads * kGqaRatio;
-        out_row_stride_ = num_v_heads_ * 128;
+        out_row_stride_ = num_v_heads_ * kHeadDim;
         prefetch_state_ = (prefetch_state != 0);
         norm_mode_ = norm_mode;
         norm_weight_fp32_ = (norm_weight_fp32 != 0);
@@ -67,15 +87,15 @@ public:
         norm_w_raw_ = norm_w_gm;
 
         if ASCEND_IS_AIC {
-            constexpr uint32_t kStateL1Bytes = 2u * kStateElems * sizeof(bfloat16_t);
-            constexpr uint32_t kQkL1Bytes = 16u * 128u * sizeof(bfloat16_t);
+            constexpr uint32_t kStateL1Bytes = kCubeDepth * kStateElems * sizeof(bfloat16_t);
+            constexpr uint32_t kQkL1Bytes = kCubeTile * kHeadDim * sizeof(bfloat16_t);
             pipe_.InitBuffer(l1_buf_, kStateL1Bytes + kQkL1Bytes);
-            pipe_.InitBuffer(l0a_buf_, 16u * 128u * sizeof(bfloat16_t));
+            pipe_.InitBuffer(l0a_buf_, kQkL1Bytes);
             pipe_.InitBuffer(l0b_buf_, 32u * static_cast<uint32_t>(kStateN) * sizeof(bfloat16_t));
-            pipe_.InitBuffer(l0c_buf_, (16u * static_cast<uint32_t>(kStateN) + 16u * 16u) * sizeof(float));
+            pipe_.InitBuffer(l0c_buf_, (kCubeTile * static_cast<uint32_t>(kStateN) + kCubeTileElems) * sizeof(float));
         }
         if ASCEND_IS_AIV {
-            pipe_.InitBuffer(ub_, 160u * 1024u);
+            pipe_.InitBuffer(ub_, norm_mode_ ? sizeof(UbLayout) : offsetof(UbLayout, norm_z));
         }
     }
 
@@ -97,9 +117,9 @@ private:
         AscendC::Nd2NzParams params;
         params.ndNum = 1;
         params.nValue = rows;
-        params.dValue = 128;
+        params.dValue = kHeadDim;
         params.srcNdMatrixStride = 0;
-        params.srcDValue = 128;
+        params.srcDValue = kHeadDim;
         params.dstNzC0Stride = c0_stride;
         params.dstNzNStride = 1;
         params.dstNzMatrixStride = 0;
@@ -110,13 +130,13 @@ private:
     {
         using namespace AscendC;
 
-        constexpr int32_t kStateBuffers = 2;
-        auto state_l1 = l1_buf_.GetWithOffset<bfloat16_t>(kStateBuffers * kStateElems, 0);
-        auto qk_l1 = l1_buf_.GetWithOffset<bfloat16_t>(16 * 128, kStateBuffers * kStateElems * sizeof(bfloat16_t));
-        auto l0a = l0a_buf_.GetWithOffset<bfloat16_t>(16 * 128, 0);
+        auto state_l1 = l1_buf_.GetWithOffset<bfloat16_t>(kCubeDepth * kStateElems, 0);
+        auto qk_l1 = l1_buf_.GetWithOffset<bfloat16_t>(kCubeTile * kHeadDim,
+            kCubeDepth * kStateElems * sizeof(bfloat16_t));
+        auto l0a = l0a_buf_.GetWithOffset<bfloat16_t>(kCubeTile * kHeadDim, 0);
         auto l0b = l0b_buf_.GetWithOffset<bfloat16_t>(32 * kStateN, 0);
-        auto proj_l0c = l0c_buf_.GetWithOffset<float>(16 * kStateN, 0);
-        auto gram_l0c = l0c_buf_.GetWithOffset<float>(16 * 16, 16 * kStateN * sizeof(float));
+        auto proj_l0c = l0c_buf_.GetWithOffset<float>(kCubeTile * kStateN, 0);
+        auto gram_l0c = l0c_buf_.GetWithOffset<float>(kCubeTileElems, kCubeTile * kStateN * sizeof(float));
 
         const int32_t core = GetBlockIdx();
         const int32_t active_jobs = slots_.GetValue(0) * num_k_heads_;
@@ -131,11 +151,11 @@ private:
         const int32_t core_head = core % num_k_heads_;
         const int32_t head_start = core_head * kStateN;
         if (prefetch_state_ && core < active_jobs) {
-            const int32_t raw = slots_.GetValue((1 + core_row) * 4);
-            const int32_t base = slots_.GetValue((1 + core_row) * 4 + 1);
+            const int32_t raw = slots_.GetValue((1 + core_row) * kMetaWidth);
+            const int32_t base = slots_.GetValue((1 + core_row) * kMetaWidth + 1);
             if (raw > 0 && raw < pages_) {
                 auto dst = state_l1[0];
-                LoadToL1(dst, state_[(static_cast<int64_t>(base) + head_start) * 128], kStateN, kStateN);
+                LoadToL1(dst, state_[(static_cast<int64_t>(base) + head_start) * kHeadDim], kStateN, kStateN);
             }
         }
 
@@ -145,17 +165,19 @@ private:
                 continue;
             }
             const int32_t row = job / num_k_heads_;
-            const int32_t raw = slots_.GetValue((1 + row) * 4);
+            const int32_t raw = slots_.GetValue((1 + row) * kMetaWidth);
             const bool active = (raw > 0 && raw < pages_);
             const int32_t cur_slot = prefetch_state_ ? (wave & 1) : 0;
 
             if (active) {
                 if (!prefetch_state_) {
-                    const int32_t base = slots_.GetValue((1 + row) * 4 + 1);
+                    const int32_t base = slots_.GetValue((1 + row) * kMetaWidth + 1);
                     auto dst = state_l1[0];
-                    LoadToL1(dst, state_[(static_cast<int64_t>(base) + (job % num_k_heads_) * kStateN) * 128], kStateN, kStateN);
+                    LoadToL1(dst,
+                        state_[(static_cast<int64_t>(base) + (job % num_k_heads_) * kStateN) * kHeadDim],
+                        kStateN, kStateN);
                 }
-                LoadToL1(qk_l1, packed_[job * gdn_recoverssm::kPackedElems], 8, 16);
+                LoadToL1(qk_l1, packed_[job * gdn_recoverssm::kPackedElems], kPackedRows, kCubeTile);
             }
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
@@ -164,11 +186,12 @@ private:
                 const int32_t next_job = job + kCubeCores;
                 const int32_t next_row = next_job / num_k_heads_;
                 const int32_t next_head = next_job % num_k_heads_;
-                const int32_t next_raw = slots_.GetValue((1 + next_row) * 4);
-                const int32_t next_base = slots_.GetValue((1 + next_row) * 4 + 1);
+                const int32_t next_raw = slots_.GetValue((1 + next_row) * kMetaWidth);
+                const int32_t next_base = slots_.GetValue((1 + next_row) * kMetaWidth + 1);
                 if (next_raw > 0 && next_raw < pages_) {
                     auto next_dst = state_l1[((wave + 1) & 1) * kStateElems];
-                    LoadToL1(next_dst, state_[(static_cast<int64_t>(next_base) + next_head * kStateN) * 128], kStateN, kStateN);
+                    LoadToL1(next_dst,
+                        state_[(static_cast<int64_t>(next_base) + next_head * kStateN) * kHeadDim], kStateN, kStateN);
                 }
             }
 
@@ -177,14 +200,15 @@ private:
                 const auto ld_a2 = gdn_recoverssm::MakeLoad2D(2);
                 const auto ld_b = gdn_recoverssm::MakeLoad2D(kStateNBlocks);
                 for (int32_t kb = 0; kb < 8; kb += 2) {
-                    LoadData(l0a[0], qk_l1[kb * 256], ld_a2);
-                    LoadData(l0b[0], state_l1[cur_slot * kStateElems + kb * kStateN * 16], ld_b);
+                    LoadData(l0a[0], qk_l1[kb * kCubeTileElems], ld_a2);
+                    LoadData(l0b[0], state_l1[cur_slot * kStateElems + kb * kStateN * kCubeTile], ld_b);
                     PipeBarrier<PIPE_MTE1>();
-                    LoadData(l0b[kStateNBlocks * 256], state_l1[cur_slot * kStateElems + (kb + 1) * kStateN * 16], ld_b);
+                    LoadData(l0b[kStateNBlocks * kCubeTileElems],
+                        state_l1[cur_slot * kStateElems + (kb + 1) * kStateN * kCubeTile], ld_b);
                     SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
                     WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
                     MmadParams mm;
-                    mm.m = 16;
+                    mm.m = kCubeTile;
                     mm.n = kStateN;
                     mm.k = 32;
                     mm.cmatrixInitVal = (kb == 0);
@@ -200,9 +224,9 @@ private:
                 SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
                 WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
                 MmadParams mm_g;
-                mm_g.m = 16;
-                mm_g.n = 16;
-                mm_g.k = 128;
+                mm_g.m = kCubeTile;
+                mm_g.n = kCubeTile;
+                mm_g.k = kHeadDim;
                 mm_g.cmatrixInitVal = true;
                 Mmad(gram_l0c, l0a, l0b, mm_g);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID5);
@@ -218,16 +242,16 @@ private:
                 const int32_t ws = core * kCubeDepth + (wave % kCubeDepth);
                 FixpipeParamsV220 fp;
                 fp.nSize = kStateN;
-                fp.mSize = 16;
-                fp.srcStride = 16;
+                fp.mSize = kCubeTile;
+                fp.srcStride = kCubeTile;
                 fp.dstStride = kStateN;
                 fp.ndNum = 1;
                 fp.quantPre = QuantMode_t::NoQuant;
                 Fixpipe(yws_[static_cast<int64_t>(ws) * kProjWsElems], proj_l0c, fp);
 
-                fp.nSize = 16;
-                fp.dstStride = 16;
-                Fixpipe(gws_[static_cast<int64_t>(ws) * 256], gram_l0c, fp);
+                fp.nSize = kCubeTile;
+                fp.dstStride = kCubeTile;
+                Fixpipe(gws_[static_cast<int64_t>(ws) * kCubeTileElems], gram_l0c, fp);
             }
             CrossCoreSetFlag<2, PIPE_FIX>(5);
             PipeBarrier<PIPE_ALL>();
@@ -244,60 +268,58 @@ private:
     __aicore__ inline void ProcessVec()
     {
         using namespace AscendC;
-        using namespace gdn_recoverssm;
 
-        uint32_t off = 0;
-        auto proj = AllocUb<float>(ub_, 8 * 256, off);
-        auto gram = AllocUb<float>(ub_, 256, off);
-        auto gates = AllocUb<float>(ub_, kGateElems, off);
-        auto keys = AllocUb<bfloat16_t>(ub_, 512, off);
-        auto values_bf16 = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
-        auto values = AllocUb<float>(ub_, 4 * 256, off);
-        auto pred = AllocUb<float>(ub_, 128, off);
-        auto result = AllocUb<float>(ub_, 128, off);
-        auto outputs = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
-        auto records = AllocUb<float>(ub_, 2 * kHeadUbPitch, off);
+        auto proj = GDN_UB_VIEW(ub_, UbLayout, proj);
+        auto gram = GDN_UB_VIEW(ub_, UbLayout, gram);
+        auto gates = GDN_UB_VIEW(ub_, UbLayout, gates);
+        auto keys = GDN_UB_VIEW(ub_, UbLayout, keys);
+        auto values_bf16 = GDN_UB_VIEW(ub_, UbLayout, values_bf16);
+        auto values = GDN_UB_VIEW(ub_, UbLayout, values);
+        auto pred = GDN_UB_VIEW(ub_, UbLayout, pred);
+        auto result = GDN_UB_VIEW(ub_, UbLayout, result);
+        auto outputs = GDN_UB_VIEW(ub_, UbLayout, outputs);
+        auto records = GDN_UB_VIEW(ub_, UbLayout, records);
 
         LocalTensor<bfloat16_t> norm_z, norm_weight_bf;
         LocalTensor<float> norm_weight_fp, norm_x, norm_gate, norm_exp, norm_square, norm_reductions,
             norm_rstd_values, norm_rstd_blocks, reduce_tmp;
         LocalTensor<uint32_t> norm_rstd_offsets;
-
         GlobalTensor<bfloat16_t> norm_z_gm;
         GlobalTensor<bfloat16_t> norm_w_bf_gm;
         GlobalTensor<float> norm_w_fp_gm;
 
         if (norm_mode_ != 0) {
-            norm_z = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
-            norm_weight_bf = AllocUb<bfloat16_t>(ub_, 128, off);
-            norm_weight_fp = AllocUb<float>(ub_, 128, off);
-            norm_x = AllocUb<float>(ub_, 4 * 256, off);
-            norm_gate = AllocUb<float>(ub_, 4 * 256, off);
-            norm_exp = AllocUb<float>(ub_, 4 * 256, off);
-            norm_square = AllocUb<float>(ub_, 4 * 256, off);
-            norm_reductions = AllocUb<float>(ub_, 64, off);
-            norm_rstd_offsets = AllocUb<uint32_t>(ub_, 8, off);
-            norm_rstd_values = AllocUb<float>(ub_, 8, off);
-            norm_rstd_blocks = AllocUb<float>(ub_, 64, off);
-            reduce_tmp = AllocUb<float>(ub_, 128, off);
+            norm_z = GDN_UB_VIEW(ub_, UbLayout, norm_z);
+            norm_weight_bf = GDN_UB_VIEW(ub_, UbLayout, norm_weight_bf);
+            norm_weight_fp = GDN_UB_VIEW(ub_, UbLayout, norm_weight_fp);
+            norm_x = GDN_UB_VIEW(ub_, UbLayout, norm_x);
+            norm_gate = GDN_UB_VIEW(ub_, UbLayout, norm_gate);
+            norm_exp = GDN_UB_VIEW(ub_, UbLayout, norm_exp);
+            norm_square = GDN_UB_VIEW(ub_, UbLayout, norm_square);
+            norm_reductions = GDN_UB_VIEW(ub_, UbLayout, norm_reductions);
+            norm_rstd_offsets = GDN_UB_VIEW(ub_, UbLayout, norm_rstd_offsets);
+            norm_rstd_values = GDN_UB_VIEW(ub_, UbLayout, norm_rstd_values);
+            norm_rstd_blocks = GDN_UB_VIEW(ub_, UbLayout, norm_rstd_blocks);
+            reduce_tmp = GDN_UB_VIEW(ub_, UbLayout, reduce_tmp);
 
             norm_z_gm.SetGlobalBuffer(norm_z_raw_);
             if (norm_weight_fp32_) {
                 norm_w_fp_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(norm_w_raw_));
-                DataCopyPad(norm_weight_fp, norm_w_fp_gm[0], DataCopyExtParams{1, 128 * sizeof(float), 0, 0, 0},
+                DataCopyPad(norm_weight_fp, norm_w_fp_gm[0], DataCopyExtParams{1, kHeadDim * sizeof(float), 0, 0, 0},
                             DataCopyPadExtParams<float>{false, 0, 0, 0});
                 SetFlag<HardEvent::MTE2_V>(0);
                 WaitFlag<HardEvent::MTE2_V>(0);
             } else {
                 norm_w_bf_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_w_raw_));
-                DataCopyPad(norm_weight_bf, norm_w_bf_gm[0], DataCopyExtParams{1, 128 * sizeof(bfloat16_t), 0, 0, 0},
+                DataCopyPad(norm_weight_bf, norm_w_bf_gm[0],
+                    DataCopyExtParams{1, kHeadDim * sizeof(bfloat16_t), 0, 0, 0},
                             DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
                 SetFlag<HardEvent::MTE2_V>(0);
                 WaitFlag<HardEvent::MTE2_V>(0);
-                Cast(norm_weight_fp, norm_weight_bf, RoundMode::CAST_NONE, 128);
+                Cast(norm_weight_fp, norm_weight_bf, RoundMode::CAST_NONE, kHeadDim);
             }
-            for (int32_t i = 0; i < 8; ++i) {
-                norm_rstd_offsets.SetValue(i, static_cast<uint32_t>(i * 32));
+            for (int32_t i = 0; i < kValueRows; ++i) {
+                norm_rstd_offsets.SetValue(i, static_cast<uint32_t>(i * kBlockBytes));
             }
             SetFlag<HardEvent::S_V>(0);
             WaitFlag<HardEvent::S_V>(0);
@@ -316,13 +338,13 @@ private:
                 owned = 1;
             } else {
                 const int32_t part = sid ^ (wave & 1);
-                first = part * 2;
-                owned = 2 - part;
+                first = part * kMaxOwnedHeads;
+                owned = kMaxOwnedHeads - part;
             }
-            const int32_t width = owned * 128;
+            const int32_t width = owned * kHeadDim;
             const int32_t row = job / num_k_heads_;
             const int32_t head = (job % num_k_heads_) * kGqaRatio + first;
-            const int32_t m_off = (1 + row) * 4;
+            const int32_t m_off = (1 + row) * kMetaWidth;
             const int32_t page = slots_.GetValue(m_off);
             const int32_t begin = slots_.GetValue(m_off + 2);
             const int32_t end = slots_.GetValue(m_off + 3);
@@ -338,11 +360,11 @@ private:
                 DataCopyPad(
                     keys,
                     packed_[static_cast<int64_t>(job) * kPackedElems],
-                    DataCopyExtParams{1, static_cast<uint32_t>(count * 128 * sizeof(bfloat16_t)), 0, 0, 0},
+                    DataCopyExtParams{1, static_cast<uint32_t>(count * kHeadDim * sizeof(bfloat16_t)), 0, 0, 0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
                 DataCopyPad(
                     values_bf16,
-                    v_[static_cast<int64_t>(begin) * value_stride_ + head * 128],
+                    v_[static_cast<int64_t>(begin) * value_stride_ + head * kHeadDim],
                     DataCopyExtParams{
                         static_cast<uint16_t>(count),
                         static_cast<uint32_t>(width * sizeof(bfloat16_t)),
@@ -357,9 +379,9 @@ private:
                 const int32_t ws = group * kCubeDepth + (wave % kCubeDepth);
                 DataCopyPad(
                     proj,
-                    yws_[static_cast<int64_t>(ws) * kProjWsElems + first * 128],
+                    yws_[static_cast<int64_t>(ws) * kProjWsElems + first * kHeadDim],
                     DataCopyExtParams{
-                        8,
+                        kPackedRows,
                         static_cast<uint32_t>(width * sizeof(float)),
                         static_cast<uint32_t>((kStateN - width) * sizeof(float)),
                         0,
@@ -367,8 +389,8 @@ private:
                     DataCopyPadExtParams<float>{false, 0, 0, 0});
                 DataCopyPad(
                     gram,
-                    gws_[static_cast<int64_t>(ws) * 256],
-                    DataCopyExtParams{1, 256 * sizeof(float), 0, 0, 0},
+                    gws_[static_cast<int64_t>(ws) * kCubeTileElems],
+                    DataCopyExtParams{1, kCubeTileElems * sizeof(float), 0, 0, 0},
                     DataCopyPadExtParams<float>{false, 0, 0, 0});
             }
             CrossCoreSetFlag<2, PIPE_MTE2>(6);
@@ -380,17 +402,17 @@ private:
                 WaitFlag<HardEvent::S_V>(0);
                 Cast(values, values_bf16, RoundMode::CAST_NONE, count * width);
 
-                float kn[4], qn[4];
+                float kn[kWindow], qn[kWindow];
                 for (int32_t t = 0; t < count; ++t) {
-                    kn[t] = gates.GetValue(32 + t);
-                    qn[t] = gates.GetValue(36 + t);
+                    kn[t] = gates.GetValue(kKeyNormOffset + t);
+                    qn[t] = gates.GetValue(kQueryNormOffset + t);
                 }
                 for (int32_t h = 0; h < owned; ++h) {
                     const int32_t lane = first + h;
-                    float decay[4], beta[4];
+                    float decay[kWindow], beta[kWindow];
                     for (int32_t t = 0; t < count; ++t) {
-                        decay[t] = gates.GetValue(t * 4 + lane);
-                        beta[t] = gates.GetValue(16 + t * 4 + lane);
+                        decay[t] = gates.GetValue(t * kGateLanes + lane);
+                        beta[t] = gates.GetValue(kBetaOffset + t * kGateLanes + lane);
                         records.SetValue(h * kHeadUbPitch + t * kRecordUbPitch + kDecayOffset, decay[t]);
                     }
                     SetFlag<HardEvent::S_V>(0);
@@ -399,8 +421,8 @@ private:
                     float prefix = 1.0f;
                     for (int32_t t = 0; t < count; ++t) {
                         prefix *= decay[t];
-                        Muls(pred, proj[t * width + h * 128], prefix * kn[t], 128);
-                        Muls(result, proj[(t + 4) * width + h * 128], prefix * qn[t], 128);
+                        Muls(pred, proj[t * width + h * kHeadDim], prefix * kn[t], kHeadDim);
+                        Muls(result, proj[(t + kWindow) * width + h * kHeadDim], prefix * qn[t], kHeadDim);
                         PipeBarrier<PIPE_V>();
                         for (int32_t j = 0; j < t; ++j) {
                             float weight = 1.0f;
@@ -408,32 +430,34 @@ private:
                                 weight *= decay[k];
                             }
                             auto previous = records[h * kHeadUbPitch + j * kRecordUbPitch];
-                            Axpy(pred, previous, weight * gram.GetValue(j * 16 + t) * kn[j] * kn[t], 128);
-                            Axpy(result, previous, weight * gram.GetValue(j * 16 + t + 4) * kn[j] * qn[t], 128);
+                            Axpy(pred, previous, weight * gram.GetValue(j * kCubeTile + t) * kn[j] * kn[t], kHeadDim);
+                            Axpy(result, previous,
+                                weight * gram.GetValue(j * kCubeTile + t + kWindow) * kn[j] * qn[t], kHeadDim);
                             PipeBarrier<PIPE_V>();
                         }
                         auto c = records[h * kHeadUbPitch + t * kRecordUbPitch];
-                        Sub(c, values[t * width + h * 128], pred, 128);
+                        Sub(c, values[t * width + h * kHeadDim], pred, kHeadDim);
                         PipeBarrier<PIPE_V>();
-                        Muls(c, c, beta[t], 128);
+                        Muls(c, c, beta[t], kHeadDim);
                         PipeBarrier<PIPE_V>();
-                        Axpy(result, c, gram.GetValue(t * 16 + t + 4) * kn[t] * qn[t], 128);
+                        Axpy(result, c, gram.GetValue(t * kCubeTile + t + kWindow) * kn[t] * qn[t], kHeadDim);
                         PipeBarrier<PIPE_V>();
-                        Muls(result, result, kCubeInvSqrt128, 128);
+                        Muls(result, result, kCubeInvSqrt128, kHeadDim);
                         PipeBarrier<PIPE_V>();
-                        Cast(outputs[t * width + h * 128], result, RoundMode::CAST_RINT, 128);
-                        Cast(c[128], keys[t * 128], RoundMode::CAST_NONE, 128);
+                        Cast(outputs[t * width + h * kHeadDim], result, RoundMode::CAST_RINT, kHeadDim);
+                        Cast(c[kHeadDim], keys[t * kHeadDim], RoundMode::CAST_NONE, kHeadDim);
                         PipeBarrier<PIPE_V>();
-                        Muls(c[128], c[128], kn[t], 128);
+                        Muls(c[kHeadDim], c[kHeadDim], kn[t], kHeadDim);
                         PipeBarrier<PIPE_V>();
                     }
                 }
                 PipeBarrier<PIPE_ALL>();
-                if (count == 4) {
+                if (count == kWindow) {
                     DataCopyPad(
                         replay_[static_cast<int64_t>(page) * replay_stride_ + head * kHeadGmPitch],
                         records,
-                        DataCopyExtParams{static_cast<uint16_t>(owned * 4), kRecordGmPitch * sizeof(float), 0, 0, 0});
+                        DataCopyExtParams{static_cast<uint16_t>(owned * kWindow),
+                            kRecordGmPitch * sizeof(float), 0, 0, 0});
                 } else {
                     for (int32_t h = 0; h < owned; ++h) {
                         DataCopyPad(
@@ -452,7 +476,7 @@ private:
             if (norm_mode_ != 0) {
                 DataCopyPad(
                     norm_z,
-                    norm_z_gm[static_cast<int64_t>(begin) * out_row_stride_ + head * 128],
+                    norm_z_gm[static_cast<int64_t>(begin) * out_row_stride_ + head * kHeadDim],
                     DataCopyExtParams{
                         static_cast<uint16_t>(count),
                         static_cast<uint32_t>(width * sizeof(bfloat16_t)),
@@ -482,31 +506,32 @@ private:
                 PipeBarrier<PIPE_V>();
 
                 const int32_t norm_rows = count * owned;
-                Duplicate(norm_reductions, 0.0f, 64);
+                Duplicate(norm_reductions, 0.0f, kNormElems);
                 PipeBarrier<PIPE_V>();
                 for (int32_t i = 0; i < norm_rows; ++i) {
-                    ReduceSum(norm_reductions[i * 8], norm_square[i * 128], reduce_tmp, 128);
+                    ReduceSum(norm_reductions[i * kFloatsPerBlock], norm_square[i * kHeadDim], reduce_tmp, kHeadDim);
                     PipeBarrier<PIPE_V>();
                 }
-                Muls(norm_reductions, norm_reductions, 1.0f / 128.0f, 64);
+                Muls(norm_reductions, norm_reductions, 1.0f / kHeadDim, kNormElems);
                 PipeBarrier<PIPE_V>();
-                Adds(norm_reductions, norm_reductions, norm_eps_, 64);
+                Adds(norm_reductions, norm_reductions, norm_eps_, kNormElems);
                 PipeBarrier<PIPE_V>();
                 // Match the FP32 inverse standard deviation used by the standalone RMSNorm.
-                Sqrt(norm_reductions, norm_reductions, 64);
-                Duplicate(norm_rstd_blocks, 1.0f, 64);
+                Sqrt(norm_reductions, norm_reductions, kNormElems);
+                Duplicate(norm_rstd_blocks, 1.0f, kNormElems);
                 PipeBarrier<PIPE_V>();
-                Div(norm_reductions, norm_rstd_blocks, norm_reductions, 64);
+                Div(norm_reductions, norm_rstd_blocks, norm_reductions, kNormElems);
                 PipeBarrier<PIPE_V>();
-                Gather(norm_rstd_values, norm_reductions, norm_rstd_offsets, uint32_t(0), 8);
+                Gather(norm_rstd_values, norm_reductions, norm_rstd_offsets, uint32_t(0), kValueRows);
                 PipeBarrier<PIPE_V>();
                 Brcb(norm_rstd_blocks, norm_rstd_values, 1, BrcbRepeatParams(1, 8));
                 PipeBarrier<PIPE_V>();
                 for (int32_t i = 0; i < norm_rows; ++i) {
-                    const int32_t r = i * 128;
-                    Mul(norm_exp[r], norm_x[r], norm_rstd_blocks[i * 8], 64, 2, BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                    const int32_t r = i * kHeadDim;
+                    Mul(norm_exp[r], norm_x[r], norm_rstd_blocks[i * kFloatsPerBlock], 64, 2,
+                        BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                     PipeBarrier<PIPE_V>();
-                    Mul(norm_x[r], norm_exp[r], norm_weight_fp, 128);
+                    Mul(norm_x[r], norm_exp[r], norm_weight_fp, kHeadDim);
                     PipeBarrier<PIPE_V>();
                 }
                 Mul(norm_x, norm_x, norm_gate, norm_elements);
@@ -518,7 +543,7 @@ private:
             }
 
             DataCopyPad(
-                output_[static_cast<int64_t>(begin * num_v_heads_ + head) * 128],
+                output_[static_cast<int64_t>(begin * num_v_heads_ + head) * kHeadDim],
                 outputs,
                 DataCopyExtParams{
                     static_cast<uint16_t>(count),
@@ -551,7 +576,7 @@ private:
     GM_ADDR norm_w_raw_{nullptr};
 
     int32_t pages_{0}, value_stride_{0}, norm_mode_{0};
-    int32_t num_k_heads_{8}, num_v_heads_{24}, out_row_stride_{3072};
+    int32_t num_k_heads_{}, num_v_heads_{}, out_row_stride_{};
     int64_t replay_stride_{0};
     float norm_eps_{1e-6f};
     bool prefetch_state_{false}, norm_weight_fp32_{false};

@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include "kernel_operator.h"
 
 namespace gdn_recoverssm {
@@ -12,15 +14,29 @@ constexpr int32_t kCachedLayers = 64;
 constexpr int32_t kHeadDim = 128;
 constexpr int32_t kWindow = 4;
 constexpr int32_t kMetaWidth = 4;  // page, state offset, begin, end
-constexpr int32_t kPackedElems = 2 * kWindow * kHeadDim;
-constexpr int32_t kGateElems = 48;  // decay, beta and Q/K norms, each padded to 16
+constexpr int32_t kPackedRows = 2 * kWindow;  // K followed by Q
+constexpr int32_t kPackedElems = kPackedRows * kHeadDim;
+constexpr int32_t kGateLanes = 4;  // GQA heads per token, padded
+constexpr int32_t kGateGroup = kWindow * kGateLanes;
+constexpr int32_t kBetaOffset = kGateGroup;
+constexpr int32_t kKeyNormOffset = kBetaOffset + kGateGroup;
+constexpr int32_t kQueryNormOffset = kKeyNormOffset + kWindow;
+constexpr int32_t kGateElems = kKeyNormOffset + kGateGroup;
+constexpr int32_t kBlockBytes = 32;
+constexpr int32_t kFloatsPerBlock = kBlockBytes / sizeof(float);
 constexpr int32_t kDecayOffset = 2 * kHeadDim;
 constexpr int32_t kRecordGmPitch = kDecayOffset + 1;
-constexpr int32_t kRecordUbPitch = (kRecordGmPitch + 7) / 8 * 8;  // 32-byte DMA alignment
+constexpr int32_t kRecordUbPitch =
+    (kRecordGmPitch + kFloatsPerBlock - 1) / kFloatsPerBlock * kFloatsPerBlock;
 constexpr int32_t kHeadGmPitch = kWindow * kRecordGmPitch;
 constexpr int32_t kHeadUbPitch = kWindow * kRecordUbPitch;
 
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
+
+// Fixed layouts are never instantiated. Use the same C++ layout for InitBuffer and its views.
+#define GDN_UB_VIEW(buffer, layout, field) \
+    (buffer).GetWithOffset<std::remove_extent_t<decltype(layout::field)>>( \
+        std::extent_v<decltype(layout::field)>, offsetof(layout, field))
 
 template <typename T>
 __aicore__ inline AscendC::LocalTensor<T> AllocUb(

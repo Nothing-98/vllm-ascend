@@ -823,7 +823,8 @@ void gdn_recoverssm_commit_bf16(
                 "gdn_recoverssm_commit_bf16: num_v_heads out of range: ", num_v_heads);
     LaunchRecoverSSM("gdn_recoverssm_commit_bf16", gdn_recoverssm_commit_bf16_impl,
         table.data_ptr(), src.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), finals.data_ptr<int32_t>(),
-        bounds.data_ptr<int32_t>(), prefixes.data_ptr<int32_t>(), rows, layers, src_stride, num_v_heads, align);
+        bounds.data_ptr<int32_t>(), prefixes.data_ptr<int32_t>(), rows, layers, src_stride, num_v_heads, align,
+        kRecoverSSMVectorCores);
 }
 #endif
 

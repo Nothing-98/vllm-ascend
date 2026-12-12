@@ -57,12 +57,13 @@ public:
         for (int32_t row = 0; row < clamped_rows; ++row) {
             const int32_t begin = starts_.GetValue(row);
             const int32_t end = starts_.GetValue(row + 1);
-            const bool valid = (begin >= 0) && (end <= tokens_) && (end > begin) && (end - begin <= 4);
-            const int32_t map_off = (clamped_rows + 1 + row) * 4;
+            const bool valid = (begin >= 0) && (end <= tokens_) && (end > begin) &&
+                (end - begin <= gdn_recoverssm::kWindow);
+            const int32_t map_off = (clamped_rows + 1 + row) * gdn_recoverssm::kMetaWidth;
             if (valid) {
                 const int32_t page = slots_.GetValue(row * index_stride_);
                 const int32_t c = page < 0 ? 0 : (page > pages_ - 1 ? pages_ - 1 : page);
-                const int32_t m_off = (1 + total) * 4;
+                const int32_t m_off = (1 + total) * gdn_recoverssm::kMetaWidth;
                 meta_ub.SetValue(m_off + 0, page);
                 meta_ub.SetValue(m_off + 1, c * page_rows_);
                 meta_ub.SetValue(m_off + 2, begin);
@@ -78,7 +79,8 @@ public:
         meta_ub.SetValue(0, total);
         SetFlag<HardEvent::S_MTE3>(0);
         WaitFlag<HardEvent::S_MTE3>(0);
-        const int32_t out_elems = (write_row_map_ != 0 ? (2 * clamped_rows + 1) : (clamped_rows + 1)) * 4;
+        const int32_t out_elems = (write_row_map_ != 0 ? (2 * clamped_rows + 1) : (clamped_rows + 1)) *
+            gdn_recoverssm::kMetaWidth;
         DataCopyExtParams p = {1, static_cast<uint32_t>(out_elems * sizeof(int32_t)), 0, 0, 0};
         DataCopyPad(meta_[0], meta_ub[0], p);
         PipeBarrier<PIPE_ALL>();
@@ -99,6 +101,24 @@ private:
 };
 
 class GdnRecoverSSMPackVerifyKernel {
+    static constexpr int32_t kMaxHeads = 32;
+    static constexpr int32_t kNormElems = gdn_recoverssm::kPackedRows * gdn_recoverssm::kFloatsPerBlock;
+    static constexpr int32_t kAbStride = gdn_recoverssm::kBlockBytes / sizeof(bfloat16_t);
+    static constexpr int32_t kAbPlane = gdn_recoverssm::kWindow * kAbStride;
+    struct UbLayout {
+        alignas(gdn_recoverssm::kBlockBytes) bfloat16_t qk_bf[gdn_recoverssm::kPackedElems];
+        alignas(gdn_recoverssm::kBlockBytes) float qk_fp[gdn_recoverssm::kPackedElems];
+        alignas(gdn_recoverssm::kBlockBytes) float reduce_tmp[gdn_recoverssm::kHeadDim], norm_tmp[kNormElems];
+        alignas(gdn_recoverssm::kBlockBytes) bfloat16_t ab_bf[2 * kAbPlane];
+        alignas(gdn_recoverssm::kBlockBytes) float ab_fp[2 * kAbPlane], a_vec[gdn_recoverssm::kGateGroup];
+        alignas(gdn_recoverssm::kBlockBytes) float b_vec[gdn_recoverssm::kGateGroup];
+        alignas(gdn_recoverssm::kBlockBytes) float alog_vec[gdn_recoverssm::kGateGroup];
+        alignas(gdn_recoverssm::kBlockBytes) float bias_vec[gdn_recoverssm::kGateGroup];
+        alignas(gdn_recoverssm::kBlockBytes) float x_vec[gdn_recoverssm::kGateGroup];
+        alignas(gdn_recoverssm::kBlockBytes) float sp_vec[gdn_recoverssm::kGateGroup];
+        alignas(gdn_recoverssm::kBlockBytes) float gates_ub[gdn_recoverssm::kGateElems], alog_ub[kMaxHeads];
+        alignas(gdn_recoverssm::kBlockBytes) float bias_ub[kMaxHeads];
+    };
 public:
     __aicore__ inline void Init(
         GM_ADDR q_gm, GM_ADDR k_gm, GM_ADDR a_gm, GM_ADDR b_gm,
@@ -130,7 +150,7 @@ public:
         packed_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(packed_gm));
         gates_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gates_gm));
 
-        pipe_.InitBuffer(ub_, 16 * 1024);
+        pipe_.InitBuffer(ub_, sizeof(UbLayout));
     }
 
     __aicore__ inline void Process()
@@ -138,31 +158,30 @@ public:
         using namespace AscendC;
 
         using namespace gdn_recoverssm;
-        uint32_t offset = 0;
-        auto qk_bf = AllocUb<bfloat16_t>(ub_, kPackedElems, offset);
-        auto qk_fp = AllocUb<float>(ub_, kPackedElems, offset);
-        auto reduce_tmp = AllocUb<float>(ub_, 128, offset);
-        auto norm_tmp = AllocUb<float>(ub_, 64, offset);
-        auto ab_bf = AllocUb<bfloat16_t>(ub_, 128, offset);
-        auto ab_fp = AllocUb<float>(ub_, 128, offset);
-        auto a_vec = AllocUb<float>(ub_, 16, offset);
-        auto b_vec = AllocUb<float>(ub_, 16, offset);
-        auto alog_vec = AllocUb<float>(ub_, 16, offset);
-        auto bias_vec = AllocUb<float>(ub_, 16, offset);
-        auto x_vec = AllocUb<float>(ub_, 16, offset);
-        auto sp_vec = AllocUb<float>(ub_, 16, offset);
-        auto gates_ub = AllocUb<float>(ub_, kGateElems, offset);
-        auto alog_ub = AllocUb<float>(ub_, 32, offset);
-        auto bias_ub = AllocUb<float>(ub_, 32, offset);
+        auto qk_bf = GDN_UB_VIEW(ub_, UbLayout, qk_bf);
+        auto qk_fp = GDN_UB_VIEW(ub_, UbLayout, qk_fp);
+        auto reduce_tmp = GDN_UB_VIEW(ub_, UbLayout, reduce_tmp);
+        auto norm_tmp = GDN_UB_VIEW(ub_, UbLayout, norm_tmp);
+        auto ab_bf = GDN_UB_VIEW(ub_, UbLayout, ab_bf);
+        auto ab_fp = GDN_UB_VIEW(ub_, UbLayout, ab_fp);
+        auto a_vec = GDN_UB_VIEW(ub_, UbLayout, a_vec);
+        auto b_vec = GDN_UB_VIEW(ub_, UbLayout, b_vec);
+        auto alog_vec = GDN_UB_VIEW(ub_, UbLayout, alog_vec);
+        auto bias_vec = GDN_UB_VIEW(ub_, UbLayout, bias_vec);
+        auto x_vec = GDN_UB_VIEW(ub_, UbLayout, x_vec);
+        auto sp_vec = GDN_UB_VIEW(ub_, UbLayout, sp_vec);
+        auto gates_ub = GDN_UB_VIEW(ub_, UbLayout, gates_ub);
+        auto alog_ub = GDN_UB_VIEW(ub_, UbLayout, alog_ub);
+        auto bias_ub = GDN_UB_VIEW(ub_, UbLayout, bias_ub);
 
         const int32_t vid = GetBlockIdx();
         const int32_t block_num = GetBlockNum();
         const int32_t total_jobs = meta_.GetValue(0) * num_k_heads_;
 
         if (vid < total_jobs) {
-            Duplicate(alog_ub, 0.0f, 32);
-            Duplicate(bias_ub, 0.0f, 32);
-            Duplicate(ab_bf, static_cast<bfloat16_t>(0.0f), 64);
+            Duplicate(alog_ub, 0.0f, kMaxHeads);
+            Duplicate(bias_ub, 0.0f, kMaxHeads);
+            Duplicate(ab_bf, static_cast<bfloat16_t>(0.0f), 2 * kMaxHeads);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(0);
             WaitFlag<HardEvent::V_MTE2>(0);
@@ -177,7 +196,7 @@ public:
                             DataCopyPadExtParams<float>{false, 0, 0, 0});
             }
             if (bias_bf16_) {
-                DataCopyPad(ab_bf[32], bias_bf_[0],
+                DataCopyPad(ab_bf[kMaxHeads], bias_bf_[0],
                             DataCopyExtParams{1, static_cast<uint32_t>(num_v_heads_ * sizeof(bfloat16_t)), 0, 0, 0},
                             DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             } else {
@@ -189,14 +208,14 @@ public:
             WaitFlag<HardEvent::MTE2_V>(0);
 
             if (alog_bf16_) {
-                Cast(alog_ub, ab_bf[0], RoundMode::CAST_NONE, 32);
+                Cast(alog_ub, ab_bf[0], RoundMode::CAST_NONE, kMaxHeads);
             }
             if (bias_bf16_) {
-                Cast(bias_ub, ab_bf[32], RoundMode::CAST_NONE, 32);
+                Cast(bias_ub, ab_bf[kMaxHeads], RoundMode::CAST_NONE, kMaxHeads);
             }
             PipeBarrier<PIPE_V>();
             if (!precomputed_exp_) {
-                Exp(alog_ub, alog_ub, 32);
+                Exp(alog_ub, alog_ub, kMaxHeads);
                 PipeBarrier<PIPE_V>();
             }
             SetFlag<HardEvent::V_S>(0);
@@ -206,13 +225,13 @@ public:
         for (int32_t job = vid; job < total_jobs; job += block_num) {
             const int32_t compact_row = job / num_k_heads_;
             const int32_t head = job % num_k_heads_;
-            const int32_t m_off = (1 + compact_row) * 4;
+            const int32_t m_off = (1 + compact_row) * gdn_recoverssm::kMetaWidth;
             const int32_t begin = meta_.GetValue(m_off + 2);
             const int32_t end = meta_.GetValue(m_off + 3);
             const int32_t count = end - begin;
 
             Duplicate(qk_bf, static_cast<bfloat16_t>(0.0f), kPackedElems);
-            Duplicate(ab_bf, static_cast<bfloat16_t>(0.0f), 128);
+            Duplicate(ab_bf, static_cast<bfloat16_t>(0.0f), 2 * kAbPlane);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(0);
             WaitFlag<HardEvent::V_MTE2>(0);
@@ -221,12 +240,12 @@ public:
             LoadHead(qk_bf[kPackedElems / 2], q_, begin, head, count, q_stride_);
             for (int32_t t = 0; t < count; ++t) {
                 DataCopyPad(
-                    ab_bf[t * 16],
+                    ab_bf[t * kAbStride],
                     a_[static_cast<int64_t>(begin + t) * a_stride_ + head * gqa_ratio_],
                     DataCopyExtParams{1, static_cast<uint32_t>(gqa_ratio_ * sizeof(bfloat16_t)), 0, 0, 0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
                 DataCopyPad(
-                    ab_bf[64 + t * 16],
+                    ab_bf[kAbPlane + t * kAbStride],
                     b_[static_cast<int64_t>(begin + t) * b_stride_ + head * gqa_ratio_],
                     DataCopyExtParams{1, static_cast<uint32_t>(gqa_ratio_ * sizeof(bfloat16_t)), 0, 0, 0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
@@ -241,30 +260,30 @@ public:
             SetFlag<HardEvent::MTE2_V>(0);
             WaitFlag<HardEvent::MTE2_V>(0);
             Cast(qk_fp, qk_bf, RoundMode::CAST_NONE, kPackedElems);
-            Cast(ab_fp, ab_bf, RoundMode::CAST_NONE, 128);
+            Cast(ab_fp, ab_bf, RoundMode::CAST_NONE, 2 * kAbPlane);
             PipeBarrier<PIPE_V>();
             Mul(qk_fp, qk_fp, qk_fp, kPackedElems);
             PipeBarrier<PIPE_V>();
-            for (int32_t p = 0; p < 8; ++p) {
-                ReduceSum(norm_tmp[p * 8], qk_fp[p * 128], reduce_tmp, 128);
+            for (int32_t p = 0; p < kPackedRows; ++p) {
+                ReduceSum(norm_tmp[p * kFloatsPerBlock], qk_fp[p * kHeadDim], reduce_tmp, kHeadDim);
                 PipeBarrier<PIPE_V>();
             }
-            Adds(norm_tmp, norm_tmp, 1e-6f, 64);
+            Adds(norm_tmp, norm_tmp, 1e-6f, kNormElems);
             PipeBarrier<PIPE_V>();
-            Sqrt(norm_tmp, norm_tmp, 64);
-            Duplicate(reduce_tmp, 1.0f, 64);
+            Sqrt(norm_tmp, norm_tmp, kNormElems);
+            Duplicate(reduce_tmp, 1.0f, kNormElems);
             PipeBarrier<PIPE_V>();
-            Div(norm_tmp, reduce_tmp, norm_tmp, 64);
+            Div(norm_tmp, reduce_tmp, norm_tmp, kNormElems);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(0);
             WaitFlag<HardEvent::V_S>(0);
 
-            for (int32_t t = 0; t < 4; ++t) {
-                for (int32_t l = 0; l < 4; ++l) {
-                    const int32_t idx = t * 4 + l;
+            for (int32_t t = 0; t < kWindow; ++t) {
+                for (int32_t l = 0; l < kGateLanes; ++l) {
+                    const int32_t idx = t * kGateLanes + l;
                     const bool act = (t < count) && (l < gqa_ratio_);
-                    a_vec.SetValue(idx, act ? ab_fp.GetValue(t * 16 + l) : 0.0f);
-                    b_vec.SetValue(idx, act ? ab_fp.GetValue(64 + t * 16 + l) : 0.0f);
+                    a_vec.SetValue(idx, act ? ab_fp.GetValue(t * kAbStride + l) : 0.0f);
+                    b_vec.SetValue(idx, act ? ab_fp.GetValue(kAbPlane + t * kAbStride + l) : 0.0f);
                     alog_vec.SetValue(idx, (l < gqa_ratio_) ? alog_ub.GetValue(head * gqa_ratio_ + l) : 1.0f);
                     bias_vec.SetValue(idx, (l < gqa_ratio_) ? bias_ub.GetValue(head * gqa_ratio_ + l) : 0.0f);
                 }
@@ -272,39 +291,39 @@ public:
             SetFlag<HardEvent::S_V>(0);
             WaitFlag<HardEvent::S_V>(0);
 
-            Add(x_vec, a_vec, bias_vec, 16);
+            Add(x_vec, a_vec, bias_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Mins(sp_vec, x_vec, 20.0f, 16);
+            Mins(sp_vec, x_vec, 20.0f, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Exp(sp_vec, sp_vec, 16);
+            Exp(sp_vec, sp_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Adds(sp_vec, sp_vec, 1.0f, 16);
+            Adds(sp_vec, sp_vec, 1.0f, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Ln(sp_vec, sp_vec, 16);
+            Ln(sp_vec, sp_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Max(sp_vec, sp_vec, x_vec, 16);
+            Max(sp_vec, sp_vec, x_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Mul(sp_vec, sp_vec, alog_vec, 16);
+            Mul(sp_vec, sp_vec, alog_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Muls(sp_vec, sp_vec, -1.0f, 16);
+            Muls(sp_vec, sp_vec, -1.0f, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Exp(gates_ub[0], sp_vec, 16);
+            Exp(gates_ub[0], sp_vec, kGateGroup);
 
-            Muls(b_vec, b_vec, -1.0f, 16);
+            Muls(b_vec, b_vec, -1.0f, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Exp(b_vec, b_vec, 16);
+            Exp(b_vec, b_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Adds(b_vec, b_vec, 1.0f, 16);
+            Adds(b_vec, b_vec, 1.0f, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Duplicate(x_vec, 1.0f, 16);
+            Duplicate(x_vec, 1.0f, kGateGroup);
             PipeBarrier<PIPE_V>();
-            Div(gates_ub[16], x_vec, b_vec, 16);
+            Div(gates_ub[kBetaOffset], x_vec, b_vec, kGateGroup);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(0);
             WaitFlag<HardEvent::V_S>(0);
 
-            for (int32_t p = 0; p < 8; ++p) {
-                gates_ub.SetValue(32 + p, norm_tmp.GetValue(p * 8));
+            for (int32_t p = 0; p < kPackedRows; ++p) {
+                gates_ub.SetValue(kKeyNormOffset + p, norm_tmp.GetValue(p * kFloatsPerBlock));
             }
             SetFlag<HardEvent::S_MTE3>(0);
             WaitFlag<HardEvent::S_MTE3>(0);
@@ -333,7 +352,7 @@ private:
     AscendC::GlobalTensor<float> alog_f32_, bias_f32_, gates_;
     AscendC::GlobalTensor<int32_t> meta_;
     int32_t q_stride_{0}, k_stride_{0}, a_stride_{0}, b_stride_{0};
-    int32_t num_k_heads_{8}, gqa_ratio_{3}, num_v_heads_{24};
+    int32_t num_k_heads_{}, gqa_ratio_{}, num_v_heads_{};
     bool precomputed_exp_{false}, alog_bf16_{false}, bias_bf16_{false};
 };
 

@@ -113,6 +113,6 @@ namespace vllm_ascend {
     extern void gdn_recoverssm_commit_bf16_impl(
         void *stream, void *table, void *src, void *counts, void *finals, void *bounds,
         void *prefixes, int32_t rows, int32_t layers, int32_t src_stride, int32_t num_v_heads,
-        bool align);
+        bool align, uint32_t block_dim);
 
 }
