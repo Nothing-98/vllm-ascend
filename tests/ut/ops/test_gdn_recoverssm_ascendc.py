@@ -18,6 +18,24 @@ def fake_ops(monkeypatch):
     return ops
 
 
+def test_verify_no_rows_preserves_supplied_output():
+    empty = torch.empty(0)
+    q = torch.empty((1, 4, 8, 128), dtype=torch.bfloat16)
+    v = torch.empty((1, 4, 16, 128), dtype=torch.bfloat16)
+    kwargs = dict(
+        checkpoint_state=empty,
+        replay_cache=empty,
+        query_start_loc=torch.tensor([0]),
+        state_indices=torch.empty(0, dtype=torch.int32),
+        spec_query_len=4,
+    )
+    verify = ops_mod.gdn_recoverssm_verify_bf16
+    assert torch.count_nonzero(verify(empty, empty, empty, empty, q, q, v, **kwargs)) == 0
+    out = torch.full_like(v, 7)
+    assert verify(empty, empty, empty, empty, q, q, v, out=out, **kwargs) is out
+    assert torch.all(out == 7)
+
+
 def test_has_ascendc_recoverssm_ops(fake_ops):
     assert ops_mod.has_ascendc_recoverssm_ops()
     del fake_ops.gdn_recoverssm_compact
@@ -31,6 +49,8 @@ def test_has_ascendc_recoverssm_ops(fake_ops):
         (2560, 20, True, 512),
         (6144, 3, False, 1024),
         (2048, 3, True, 1024),
+        (128, 363, True, 128),  # Two BF16 buffers plus metadata exactly fill the UB budget.
+        (128, 364, True, None),
         (0, 3, False, None),
         (2560, 0, False, None),
         (13, 3, False, None),
@@ -106,7 +126,9 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch, fake_ops, hk, hv, shared):
         exp_a_log=exp_a_log,
         step_meta=meta,
     )
-    assert out.shape == v.shape
+    # The mocked kernel leaves every token untouched, just like padding.
+    assert out.shape == v.shape and out.is_contiguous()
+    assert torch.count_nonzero(out) == 0
     fake_ops.gdn_recoverssm_step_meta.assert_called_once()
     assert fake_ops.gdn_recoverssm_step_meta.call_args.args[-1] == int(shared)
     fake_ops.gdn_recoverssm_pack_verify.assert_called_once()

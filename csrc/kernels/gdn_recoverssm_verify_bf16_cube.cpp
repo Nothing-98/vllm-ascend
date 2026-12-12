@@ -303,6 +303,7 @@ private:
             WaitFlag<HardEvent::S_V>(0);
         }
 
+        // MIX_AIC_1_2 pairs two AIVs per Cube job. The sub-block ID splits the value heads.
         const int32_t group = GetBlockIdx() / 2;
         const int32_t sid = GetSubBlockIdx();
         const int32_t active_jobs = slots_.GetValue(0) * num_k_heads_;

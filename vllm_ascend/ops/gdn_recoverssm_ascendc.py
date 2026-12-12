@@ -18,7 +18,10 @@ _WORKSPACE_SLOTS = 24 * 2  # Two pipeline slots per A3 Cube core.
 _PREFETCH_JOB_THRESHOLD = 64
 
 _COMPACT_UB_LIMIT_BYTES = 184 * 1024
-_COMPACT_METADATA_BYTES = 3 * 64 * 8 + 256 * 4
+_COMPACT_CACHED_LAYERS = 64
+_COMPACT_MAX_ROWS = 256
+# Match Compact's three int64 layer tables and int32 active row indices in UB.
+_COMPACT_METADATA_BYTES = 3 * _COMPACT_CACHED_LAYERS * 8 + _COMPACT_MAX_ROWS * 4
 _COMPACT_TILE_CANDIDATES = (2560, 1024, 512, 256, 128)
 _NORM_MODE_MAP = {None: 0, "silu": 1, "swish": 1, "sigmoid": 2}
 
@@ -59,7 +62,11 @@ def gdn_recoverssm_compact(
     dim_stride: int | None,
     null_block_id: int = 0,
 ) -> None:
-    """Dynamic multilayer BF16 conv-state Compact via pure AscendC."""
+    """Compact convolution states in place across layers.
+
+    Only conv_state_ref tracks mutation. Keep all storage in conv_state_base_addrs
+    alive and serialize access until the kernel completes.
+    """
     del conv_state_dim_strides
     rows, layers = state_indices.numel(), conv_state_base_addrs.numel()
     if rows == 0 or layers == 0:
@@ -195,7 +202,8 @@ def gdn_recoverssm_verify_bf16(
         )
     gqa_ratio = num_v_heads // num_k_heads
     if out is None:
-        out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        # Verify writes only active tokens. Zero padding on every graph replay.
+        out = torch.zeros(v.shape, dtype=v.dtype, device=v.device)
     if tokens == 0 or rows == 0:
         return out
 
@@ -249,7 +257,11 @@ def gdn_recoverssm_commit_bf16(
     spec_query_len: int,
     align_mode: bool,
 ) -> None:
-    """Pure AscendC BF16 backward Commit."""
+    """Commit replay updates in place to the layer states addressed by table.
+
+    Only state tracks mutation. Keep all referenced storage alive and serialize
+    access until the kernel completes.
+    """
     rows, layers = indices.numel(), table.shape[2]
     num_v_heads = state.shape[1]
     if (
