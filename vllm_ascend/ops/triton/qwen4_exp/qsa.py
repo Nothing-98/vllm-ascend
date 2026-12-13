@@ -41,6 +41,25 @@ _INDEXER_LARGE_TILE_THRESHOLD = 1024
 
 
 @triton.jit
+def _wp4_pack_dense(blocks, positions, lengths, mapping, out, TILE: tl.constexpr):
+    # One live request. The single sequence length is broadcast across this tile.
+    r = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    valid = tl.load(mapping + r) == 0
+    n = tl.where(valid, tl.load(lengths), 0)
+    p = tl.load(positions + r).to(tl.int32) + 1
+    complete = tl.minimum(p // 4, n // 4)
+    col = tl.arange(0, 512)
+    groups = tl.load(blocks + r[:, None] * 512 + col[None, :])
+    main = tl.where(col[None, :] < complete[:, None], groups, -1)
+    start = (p // 4) * 4
+    tl.store(out + r[:, None] * 515 + col[None, :], main)
+    for j in tl.static_range(3):
+        v = tl.where(start+j < tl.minimum(p, n), start+j, -1)
+        tl.store(out + r * 515 + 512 + j, v)
+
+
+
+@triton.jit
 def _pack_qsa_tile(blocks, positions, lengths, mapping, out, nrows, nreq,
                    stride_src, stride_dst, TILE: tl.constexpr):
     # Compact 512 IDs followed by three raw tail tokens. Keep the main
@@ -532,6 +551,19 @@ def pack_qsa_group_indices_npu(
             and block_indices.stride(1) == out.stride(1) == 1 and sequence_lengths.numel()
             and all(x.is_contiguous() for x in (query_positions, token_to_req, sequence_lengths))):
         rows = block_indices.shape[0]
+        if (
+            os.getenv("QWEN4_WP4_PACK_DENSE") == "1" and sequence_lengths.numel() == 1
+            and rows >= 512 and rows % 16 == 0 and block_indices.is_contiguous() and out.is_contiguous()
+            and block_indices.stride(0) == 512 and out.stride(0) == 515
+            and block_indices.dtype == out.dtype == token_to_req.dtype == sequence_lengths.dtype == torch.int32
+            and query_positions.dtype in (torch.int32, torch.int64)
+        ):
+            # The C8 QSA model accepts positions within its 1M cache (or -1 padding).
+            _wp4_pack_dense[(rows // 16,)](
+                block_indices, query_positions, sequence_lengths, token_to_req, out,
+                TILE=16, num_warps=1, num_stages=1,
+            )
+            return out
         _pack_qsa_tile[(triton.cdiv(rows, 8),)](
             block_indices, query_positions, sequence_lengths, token_to_req, out, rows, sequence_lengths.numel(),
             block_indices.stride(0), out.stride(0), TILE=8, num_warps=1,
