@@ -26,45 +26,6 @@ def _validate_rope_positions(
         raise ValueError("QSA positions, rotary cache and input must share a device")
 
 
-@triton.jit
-def _wp4_norm_rows(x, w, rows, y, N, SX: tl.constexpr, H: tl.constexpr,
-                   W: tl.constexpr, EPS: tl.constexpr, TILE: tl.constexpr):
-    # Four 128-lane heads per row. Read a 2D rectangle even for strided Q/K.
-    tok = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    c = tl.arange(0, 512)
-    a = tl.load(x + tok[:, None] * SX + c[None, :])
-    a32 = tl.reshape(a, (TILE * 4, 128)).to(tl.float32)
-    weight = tl.load(w + tl.arange(0, 128)).to(tl.float32) + 1.0
-    inv = tl.rsqrt(tl.sum(a32 * a32, axis=1) / 128 + EPS)
-    norm = (a32 * inv[:, None] * weight[None, :]).to(tl.bfloat16)
-
-    lane = tl.arange(0, 32)
-    off = tok[:, None] * 64 + lane[None, :]
-    mh = (lane % 3 == 1) & (lane < H * 3)
-    mw = (lane % 3 == 2) & (lane < W * 3)
-    ct = tl.load(rows + off).to(tl.float32)
-    ch = tl.load(rows + N * 64 + off).to(tl.float32)
-    cw = tl.load(rows + N * 128 + off).to(tl.float32)
-    st = tl.load(rows + off + 32).to(tl.float32)
-    sh = tl.load(rows + N * 64 + off + 32).to(tl.float32)
-    sw = tl.load(rows + N * 128 + off + 32).to(tl.float32)
-    cos = tl.where(mh[None, :], ch, tl.where(mw[None, :], cw, ct))
-    sin = tl.where(mh[None, :], sh, tl.where(mw[None, :], sw, st))
-    first = extract_slice(norm, offsets=(0, 0), sizes=(TILE * 4, 32), strides=(1, 1))
-    second = extract_slice(norm, offsets=(0, 32), sizes=(TILE * 4, 32), strides=(1, 1))
-    u = tl.reshape(first, (TILE, 4, 32))
-    z = tl.reshape(second, (TILE, 4, 32))
-    uc = (u * cos[:, None, :]).to(tl.bfloat16)
-    zs = (z * sin[:, None, :]).to(tl.bfloat16)
-    zc = (z * cos[:, None, :]).to(tl.bfloat16)
-    us = (u * sin[:, None, :]).to(tl.bfloat16)
-    lo = tl.reshape((uc - zs).to(tl.bfloat16), (TILE * 4, 32))
-    hi = tl.reshape((zc + us).to(tl.bfloat16), (TILE * 4, 32))
-    result = insert_slice(norm, lo, offsets=(0, 0), sizes=(TILE * 4, 32), strides=(1, 1))
-    result = insert_slice(result, hi, offsets=(0, 32), sizes=(TILE * 4, 32), strides=(1, 1))
-    tl.store(y + tok[:, None] * 512 + c[None, :], tl.reshape(result, (TILE, 512)))
-
-
 @triton.jit(do_not_specialize=["position_stride_axis", "position_stride_token", "cache_rows"])
 def _qsa_rmsnorm_mrope_kernel(
     input_ptr,
@@ -216,22 +177,6 @@ def triton_qsa_rmsnorm_mrope(
     if not num_tokens:
         return output
     # Amortize the position/cache reads while keeping each program's UB small.
-    if (
-        os.getenv("QWEN4_WP4_NORM_ROWS") == "1" and positions is not None and has_mrope
-        and num_heads == 4 and head_dim == 128 and rope_dim == 64
-        and tensor.stride(1) == 128 and tensor.stride(0) in (512, 640)
-        and output.is_contiguous() and weight.is_contiguous() and cos_sin.is_contiguous()
-        and num_tokens >= 512 and num_tokens % 16 == 0
-    ):
-        # Preserve distinct T/H/W and arbitrary position strides. Gather entire
-        # rows, never individual rotary lanes. No cross-forward tensor cache.
-        idx = positions.clamp(0, cos_sin.shape[0] - 1).reshape(-1)
-        rows = torch.index_select(cos_sin, 0, idx)
-        _wp4_norm_rows[(num_tokens // 16,)](
-            tensor, weight, rows, output, num_tokens, SX=tensor.stride(0),
-            H=mrope_section[1], W=mrope_section[2], EPS=eps, TILE=16, num_warps=1, num_stages=1,
-        )
-        return output
     block_heads = min(4, triton.next_power_of_2(num_heads))
     _qsa_rmsnorm_mrope_kernel[(num_tokens, triton.cdiv(num_heads, block_heads))](
         tensor,
