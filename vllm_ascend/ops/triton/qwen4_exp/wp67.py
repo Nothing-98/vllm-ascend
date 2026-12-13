@@ -72,6 +72,8 @@ class GateHCContext:
 
     def consume(self, returned):
         if self.out is None:
+            if getattr(self, "r6_pending", None) is not None:
+                raise RuntimeError("R6 HC consumer was bypassed")
             return None
         # Only a reshape/view is legal after the TP1 gate. Refuse any
         # reduction or copy before using an already materialized HC result.
@@ -84,6 +86,20 @@ class GateHCContext:
         if not getattr(GateHCContext, "seen", False):
             print("R5_HC_ACTIVE",flush=True)
             GateHCContext.seen=True
+        pending = getattr(self, "r6_pending", None)
+        if pending is not None:
+            from vllm_ascend.ops.fused_moe.r6_fused_hc import load, run
+            path, x, idx, weights = pending
+            shared, gate, routed = self.out
+            if routed.data_ptr() != x.data_ptr():
+                raise RuntimeError("R6 TP1 route transformed before GateHC")
+            if not getattr(GateHCContext, "seen_r6",False):
+                print("R6_UNPERMUTE_HC",path,weights.shape[0],flush=True)
+                GateHCContext.seen_r6=True
+            for v in (x,idx,weights):
+                v.record_stream(self.main)
+            self.r6_pending = None
+            return run(load(path), x, idx, weights, shared, gate, self.h, self.a)
         return gate_hc(*self.out, self.h, self.a)
 
 

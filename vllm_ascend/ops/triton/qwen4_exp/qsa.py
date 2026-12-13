@@ -968,6 +968,32 @@ def _prepare_qsa_compression_source_row_map(
     return source_row_map
 
 
+@lru_cache(None)
+def _load_r6_compress(path):
+    f = ct.CDLL(path).aclrtlaunch_qsa_r6
+    f.argtypes = [ct.c_uint32] + [ct.c_void_p]*14 + [ct.c_uint32]*18 + [ct.c_float]
+    f.restype = ct.c_uint32
+    print("R6_COMPRESS_ACTIVE",path,flush=True)
+    return f
+
+def _compress_r6(path,x,w,r,p,slots,y,s,ids,starts,logical,h,blocks,hp,use_pos,eps):
+    if (w.dtype != torch.bfloat16 or not w.is_contiguous() or w.numel()!=128 or r.stride(0)!=64
+            or not all(t.is_contiguous() for t in (ids,starts,slots,logical))
+            or h.stride(3)!=1 or h.stride(0)%16 or (h.stride(1)%16 and not (h.stride(1)==140 and h.stride(0)==1120))
+            or y.shape[0]*y.stride(0)>=2**32 or h.shape[0]*h.stride(0)>=2**32
+            or h.shape[1]<4 or not r.shape[0]):
+        return False
+    args=(x,w,r,p.long() if use_pos else logical,slots.long(),y,s,ids.int(),starts.int(),logical.long(),h,blocks.int(),hp)
+    f=_load_r6_compress(path)
+    ps=args[3].stride() if use_pos else (0,0,0)
+    rc=f(40,torch.npu.current_stream(x.device).npu_stream,*[a.data_ptr() for a in args],
+         x.shape[0],x.stride(0),y.shape[1],y.stride(0),y.shape[0]*y.shape[1],r.shape[0],
+         ps[0],ps[2],h.shape[0],h.shape[1],h.stride(0),h.stride(1),hp.stride(0),hp.stride(1),hp.stride(3),
+         args[11].stride(0),starts.numel()-1,int(use_pos),eps)
+    if rc: raise RuntimeError(f"qsa_r6 launch failed: {rc}")
+    return True
+
+
 def qsa_compress_groups_with_ratio(
     raw_keys: torch.Tensor,
     raw_positions: torch.Tensor,
@@ -1082,6 +1108,12 @@ def qsa_compress_groups_with_ratio(
             and raw_keys.dtype == torch.bfloat16 and raw_keys.shape == (rows, 1, 128)
             and raw_keys.stride(2) == 1 and 128 <= raw_keys.stride(0) <= 4096
             and raw_keys.stride(0) % 16 == 0):
+        path = os.getenv("QWEN4_R6_COMPRESS_SO")
+        if path and not torch.compiler.is_compiling() and _compress_r6(
+            path,raw_keys,norm_weight,rotary_cache,raw_positions,compressed_slots,compressed_codes,compressed_scales,
+            token_to_req,query_start_loc,logical_positions,compressor_state_cache,compressor_state_block_table,
+            rope_cache,load_rope_positions,norm_eps):
+            return None
         pooled = _pool4(raw_keys).unsqueeze(1)
         kernel, grid = _r4_compress_c8, rows // 4
     kernel[(grid,)](

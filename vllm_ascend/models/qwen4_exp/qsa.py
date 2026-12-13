@@ -1717,6 +1717,10 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+if __import__("os").getenv("QWEN4_R6_FAST_STEP_META")=="1":
+    from vllm_ascend.ops.triton.qwen4_exp.r6_step_metadata import build as _r6_meta
+    qsa_indexer.build_qsa_metadata = _r6_meta
+
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
@@ -1997,7 +2001,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             gated = flat_output
         else:
-            gated = flat_output * torch.sigmoid(gate.view(rows, -1))
+            if (c8_shared and os.getenv("QWEN4_R6_GATE") == "1"
+                    and not torch.compiler.is_compiling() and rows >= 8064 and rows % 2 == 0
+                    and flat_output.shape[1] == 4096 and flat_output.dtype == torch.bfloat16
+                    and gate.is_contiguous() and flat_output.is_contiguous()):
+                from vllm_ascend.ops.triton.qwen4_exp.r6_gate import gate as r6_gate
+                gated = r6_gate(flat_output, gate.view(rows, -1))
+            else:
+                gated = flat_output * torch.sigmoid(gate.view(rows, -1))
         result, _ = self.o_proj(gated)
         return result
 

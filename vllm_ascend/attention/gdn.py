@@ -1347,6 +1347,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
+                r6_path = os.getenv("QWEN4_R6_GDN_PERSISTENT_NORM")
+                if (r6_path and z is not None and not has_spec_decode and norm_scatter_out is None
+                        and attn_metadata.num_decodes == 0 and attn_metadata.num_spec_decodes == 0
+                        and num_actual_tokens == value_non_spec.shape[1] and get_pcp_group().world_size == 1):
+                    from vllm_ascend.device.r6_gdn import try_r6
+                    final_r6 = try_r6(
+                        r6_path, query_non_spec, key_non_spec, value_non_spec, g_non_spec,
+                        beta_non_spec, initial_state, attn_metadata.non_spec_prefill_metadata.chunk,
+                        z[:num_actual_tokens], self.norm, core_attn_out[:num_actual_tokens],
+                    )
+                    if final_r6 is not None:
+                        scatter_ssm_states_(ssm_state, prefill_state_indices, final_r6)
+                        maybe_save_kv_layer_to_connector(self.prefix, [])
+                        return
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,

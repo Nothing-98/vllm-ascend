@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import weakref
+import os
+from .r6_overlap import launch_callback
 
 import torch
 import torch.nn.functional as F
@@ -890,18 +892,55 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 if shared_input_is_gathered
                 else self.ascend_shared_experts.prepare_input_before_routed(shared_hidden_states)
             )
-            router_logits, shared_input_ready, router_output_ready, submitted_gate_up = (
-                self._prepare_router_and_milestones(
-                    prepared_shared_input,
-                    shared_hidden_states,
-                    router_logits,
+            shift = (
+                os.getenv("QWEN4_R6_MOE_STREAM_SHIFT") == "1"
+                and not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()
+                and getattr(self.ascend_shared_experts, "multistream_overlap", False)
+                and not shared_input_is_gathered and not defer_shared_output_wait
+                and hidden_states.ndim == 2 and 4032 <= hidden_states.shape[0] <= 8192
+                and hidden_states.shape[1] == 2048 and hidden_states.dtype == torch.bfloat16
+                and latent_width is None and not self._megamoe_shared_expert_fused
+            )
+            if shift:
+                if self.is_internal_router:
+                    router_input = self._prepare_router_input(shared_hidden_states, router_logits)
+                    router_logits = self._apply_router_linear(router_input)
+                submitted_gate_up = None
+                shared_input_ready = router_output_ready = None
+                def start_side():
+                    nonlocal submitted_gate_up, shared_input_ready, router_output_ready
+                    if shared_input_ready is not None:
+                        return
+                    shared_input_ready = router_output_ready = maybe_record_event()
+                    prepared_execution = self._prepare_shared_for_router_overlap(
+                        prepared_shared_input, shared_input_ready)
+                    if prepared_execution is not None:
+                        submitted_gate_up = self.ascend_shared_experts.enqueue_gate_up_after_router(
+                            prepared_execution, router_output_ready)
+                token = launch_callback.set(start_side)
+                try:
+                    routed_out, milestones = self.routed_experts.forward_impl(
+                        hidden_states=hidden_states, router_logits=router_logits, input_ids=input_ids)
+                finally:
+                    launch_callback.reset(token)
+                if shared_input_ready is None:
+                    start_side()
+                elif not getattr(self, "_r6_shift_seen", False):
+                    print("R6_MOE_STREAM_SHIFT", hidden_states.shape[0], submitted_gate_up is not None, flush=True)
+                    self._r6_shift_seen = True
+            else:
+                router_logits, shared_input_ready, router_output_ready, submitted_gate_up = (
+                    self._prepare_router_and_milestones(
+                        prepared_shared_input,
+                        shared_hidden_states,
+                        router_logits,
+                    )
                 )
-            )
-            routed_out, milestones = self.routed_experts.forward_impl(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
-            )
+                routed_out, milestones = self.routed_experts.forward_impl(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready
             milestones.router_output_ready = router_output_ready

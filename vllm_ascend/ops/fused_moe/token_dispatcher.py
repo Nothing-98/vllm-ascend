@@ -459,7 +459,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             and quant_mode == 1 and quant_type == QuantType.W4A8
             and expert_map is None and global_num_experts == 256
             and global_redundant_expert_num == 0 and self.top_k == 8
-            and 4096 <= num_tokens <= 8192
+            and 4032 <= num_tokens <= 8192
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.shape == (num_tokens, 2048) and hidden_states.is_contiguous()
@@ -504,11 +504,46 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        r6_library = os.getenv("QWEN4_R6_UNPERMUTE_SO")
+        weights = combine_metadata.topk_weights
+        idx = combine_metadata.expanded_row_idx
+        rows = weights.shape[0]
+        if (r6_library and 4032 <= rows <= 8192 and rows % 4 == 0
+                and self.num_experts_local == 256 and self.top_k == 8
+                and weights.shape == (rows, 8) and weights.dtype in (torch.bfloat16, torch.float32)
+                and hidden_states.shape == (rows * 8, 2048) and hidden_states.dtype == torch.bfloat16
+                and idx.dtype == torch.int32 and idx.numel() == rows * 8
+                and idx.is_contiguous() and hidden_states.is_contiguous() and weights.is_contiguous()
+                and idx.device == hidden_states.device == weights.device and idx.device.type == "npu"
+                and not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()):
+            from .r6_unperm import run, load
+            if not getattr(self, "_r6_unperm_seen", False):
+                print("R6_UNPERMUTE", rows, str(weights.dtype), r6_library, flush=True)
+                self._r6_unperm_seen = True
+            fused_path = os.getenv("QWEN4_R6_UNPERMUTE_HC_SO")
+            ctx = None
+            if (fused_path and rows % 16 == 0 and os.getenv("QWEN4_WP7_GATE_HC") == "1"):
+                from vllm_ascend.ops.triton.qwen4_exp.wp67 import _pending
+                ctx = _pending.get()
+            if (ctx is not None and ctx.out is None and ctx.a is not None
+                    and ctx.h.shape == (rows,8192) and ctx.a.shape == (rows,4)
+                    and torch.npu.current_stream() == ctx.main
+                    and all(t.is_contiguous() and t.dtype == torch.bfloat16 and t.device == idx.device
+                            for t in (ctx.h,ctx.a))):
+                if getattr(ctx, "r6_pending", None) is not None:
+                    raise RuntimeError("Repeated TP1 routed expert in one GateHC context")
+                # A non-owning alias supplies only shape and identity between the TP1
+                # routed return and try_gate_hc. It must never undergo a transform.
+                final_hidden_states = hidden_states[:rows]
+                ctx.r6_pending = (fused_path,hidden_states,idx,weights)
+            else:
+                final_hidden_states = run(load(r6_library), hidden_states, idx, weights)
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 

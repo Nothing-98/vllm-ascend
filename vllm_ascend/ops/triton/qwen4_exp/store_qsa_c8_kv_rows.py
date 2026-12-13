@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused dynamic INT8 K and static per-channel INT8 V paged cache writes for Qwen4Exp GBSA."""
 
+import os
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -115,6 +116,90 @@ def _store_c8_kv_rows(
                 tl.store(value_codes + vc_dst + dim, v_q, dmask)
 
 
+@triton.jit(
+    do_not_specialize=(
+        "k_row_stride",
+        "k_head_stride",
+        "v_row_stride",
+        "v_head_stride",
+        "kc_page_stride",
+        "kc_token_stride",
+        "kc_head_stride",
+        "vc_page_stride",
+        "vc_token_stride",
+        "vc_head_stride",
+        "ks_page_stride",
+        "ks_token_stride",
+        "ks_head_stride",
+        "num_rows",
+        "capacity",
+    )
+)
+def _r6_store(
+    keys,
+    values,
+    slots,
+    key_codes,
+    value_codes,
+    key_scales,
+    v_scale,
+    k_row_stride,
+    k_head_stride,
+    k_dim_stride,
+    v_row_stride,
+    v_head_stride,
+    v_dim_stride,
+    kc_page_stride,
+    kc_token_stride,
+    kc_head_stride,
+    vc_page_stride,
+    vc_token_stride,
+    vc_head_stride,
+    ks_page_stride,
+    ks_token_stride,
+    ks_head_stride,
+    num_rows,
+    capacity,
+    PAGE: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    VALUE_MIN: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
+):
+    dim = tl.arange(0, BLOCK)
+    dmask = dim < DIM
+    vs0 = tl.load(v_scale+dim)
+    vs1 = tl.load(v_scale+DIM+dim)
+    for row in range(tl.program_id(0),num_rows,tl.num_programs(0)):
+        slot64=tl.load(slots+row)
+        if (slot64>=0)&(slot64<capacity):
+            slot=slot64.to(tl.int32)
+            page,token=slot//PAGE,slot%PAGE
+            for head in tl.static_range(2):
+                k_src = row.to(tl.int32) * k_row_stride + head * k_head_stride
+                v_src = row.to(tl.int32) * v_row_stride + head * v_head_stride
+                kc_dst = page * kc_page_stride + token * kc_token_stride + head * kc_head_stride
+                vc_dst = page * vc_page_stride + token * vc_token_stride + head * vc_head_stride
+                if EVEN_DIM:
+                    k_val = tl.load(keys + k_src + dim * k_dim_stride).to(tl.float32)
+                    k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
+                    k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
+                    k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                    tl.store(key_codes + kc_dst + dim, k_q)
+                    tl.store(
+                        key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
+                        k_sc,
+                    )
+                    v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
+                    vs_row = vs0 if head == 0 else vs1
+                    v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
+                    v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
+                    tl.store(value_codes + vc_dst + dim, v_q)
+
+
 def store_qsa_c8_kv_rows(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -139,7 +224,14 @@ def store_qsa_c8_kv_rows(
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())
-    _store_c8_kv_rows[(cores,)](
+    # One slot load per token. Keep scalar div_rn for both heads.
+    r6 = (os.getenv("QWEN4_R6_QSA_KV") == "1" and updates >= 128
+          and key_cache.shape[2:] == (2, 256) and keys.shape[1:] == (2, 256)
+          and values.shape[1:] == (2, 256)
+          and all(x.numel() == 0 or sum((n - 1) * s for n, s in zip(x.shape, x.stride())) < 2**31
+                  for x in (key_cache, value_cache, scales_view, keys, values)))
+    impl = _r6_store if r6 else _store_c8_kv_rows
+    impl[(cores,)](
         keys,
         values,
         slots,

@@ -128,7 +128,7 @@ def _r4_private_nz():
         return False
     obj = Path("/usr/local/Ascend/cann/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910_93/"
                "ops_transformer/text_gated_residual/TextGatedResidual_ff641c55446781e709503cdf235f26be.o")
-    if hashlib.sha256(obj.read_bytes()).hexdigest() != "1444f81c82251e163226e3bda4c90ec628f695ea9b2fde3e470837605d79bacd":
+    if hashlib.sha256(obj.read_bytes()).hexdigest() != "6288ac2834e3d12eb489403837069066249325f87eb53336b1bd5fc90927f75e":
         raise RuntimeError("Private TextGR kernel and NZ weights must be loaded together")
     return True
 
@@ -336,7 +336,7 @@ class AscendTextGatedResidual(GatedResidual):
             w_down = down.weight.detach()
             w_gate = None
         w_up = self.input_mix_weight_up.weight.detach()
-        if self._r4_packed is not None and 4096 <= hidden_states.shape[0] <= 8192:
+        if self._r4_packed is not None and 4032 <= hidden_states.shape[0] <= 8192:
             w_down, w_up, w_gate = self._r4_packed
             logger.info_once("Qwen4 R4 TextGR nZ large path active")
         outputs = torch.ops.cann_ops_transformer.text_gated_residual(
@@ -356,6 +356,29 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+        t = hidden_states.shape[0]
+        if (os.getenv("QWEN4_R6_TEXTGR_FUSED_COMBINE")=="1" and
+            self._r4_packed is not None and self.use_combine and
+            not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing() and
+            4032<=t<=8192 and t%64==0 and hidden_states.shape==(t,8192) and
+            prev_block_output.shape==(t,2048) and prev_injection is not None and
+            prev_injection.shape==(t,4) and hidden_states.is_contiguous() and
+            self._textgr_gamma.dtype==torch.float32 and self._textgr_gamma.numel()==8192 and
+            all(x.dtype==torch.bfloat16 for x in (prev_block_output,prev_injection,hidden_states))):
+            # Private nZ ABI. Keep the allocation alive through the stream-ordered call.
+            pack = torch.empty(8200+t*1032,dtype=torch.float32,device=hidden_states.device)
+            if not hasattr(self,"_r6_gamma"):
+                self._r6_gamma=torch.cat([self._textgr_gamma.new_tensor([-8191.,-4093.,0.,0.,0.,0.,0.,0.]),self._textgr_gamma.reshape(-1)])
+            pack[:8200].copy_(self._r6_gamma)
+            payload=pack[8200:].view(torch.bfloat16).view(t,2064)
+            payload[:,:2048].copy_(prev_block_output)
+            payload[:,2048:2052].copy_(prev_injection)
+            down,up,gate=self._r4_packed
+            y=torch.ops.cann_ops_transformer.text_gated_residual(hidden_states.unsqueeze(0),
+                down,up,w_gate=gate,channels=self.hc_count,gamma=pack[:8192],
+                eps=self.config.rms_norm_eps,need_backward=False)
+            logger.info_once("R6_TEXTGR_FUSED_COMBINE active")
+            return hidden_states,y[0].squeeze(0),y[1].squeeze(0)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.

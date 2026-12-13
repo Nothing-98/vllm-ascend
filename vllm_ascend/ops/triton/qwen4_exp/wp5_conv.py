@@ -123,7 +123,7 @@ def strided_conv_gate(x, ba, weight, history, slot, init, a_log, dt_bias, raw=Fa
     g = x.new_empty((1, rows, 32), dtype=torch.float32)
     beta = torch.empty_like(g, dtype=torch.bfloat16)
     library=os.getenv("QWEN4_R4_CONV_SO")
-    if (library and 4096 <= rows <= 8192 and x.device.type=="npu"
+    if (library and 4032 <= rows <= 8192 and x.device.type=="npu"
         and x.stride(0) in (12288,12352) and weight.dtype==x.dtype
         and x.device.index==torch.npu.current_device() and not torch.npu.is_current_stream_capturing()):
         prev=x.new_empty((3,8192))

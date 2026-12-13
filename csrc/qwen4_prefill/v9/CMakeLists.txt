@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(r4ho LANGUAGES CXX)
+set(ASCEND_CANN_PACKAGE_PATH "/usr/local/Ascend/cann")
+set(SOC_VERSION "Ascend910_9382")
+set(RUN_MODE "npu")
+include(${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+ascendc_library(r6fla SHARED r6.cpp)
+ascendc_include_directories(r6fla PRIVATE "${FLA_ROOT}/common" "${ASCEND_CANN_PACKAGE_PATH}/include" "${CMAKE_CURRENT_BINARY_DIR}")

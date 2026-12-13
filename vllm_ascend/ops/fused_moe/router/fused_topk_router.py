@@ -327,8 +327,16 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 expert_replica_routing_table=self._get_gating_map_table(),
             )
             return topk_weights, topk_ids
+        import os
+        widen = (
+            os.getenv("QWEN4_R6_EXACT_FP32_TOPK") == "1" and not torch.compiler.is_compiling()
+            and router_logits.dtype == torch.bfloat16 and router_logits.ndim == 2
+            and 4032 <= router_logits.shape[0] <= 8192 and router_logits.shape[1] == 256
+            and self.top_k == 8 and self.e_score_correction_bias is None
+            and norm_type == 0 and topk_group == num_expert_group == 1
+        )
         topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(
-            router_logits,
+            router_logits.float() if widen else router_logits,
             k=self.top_k,
             k_group=topk_group,
             group_count=num_expert_group,
@@ -341,4 +349,11 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             bias=self.e_score_correction_bias,
         )
 
+        if os.getenv("QWEN4_R6_MOE_STREAM_SHIFT") == "1" and not torch.compiler.is_compiling():
+            from ..r6_overlap import launch_callback
+            callback = launch_callback.get()
+            if callback is not None:
+                callback()
+        if widen:
+            topk_weights = topk_weights.to(router_logits.dtype)
         return topk_weights, topk_ids
