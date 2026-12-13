@@ -467,7 +467,10 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             and topk_ids.shape == (num_tokens, 8) and topk_ids.device == hidden_states.device
             and not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()
         ):
-            from dispatch4 import dispatch
+            if (os.getenv("QWEN4_R6_TILE_DESC_DIR") and num_tokens in (4032,4096,8064,8192)):
+                from .r6safe import dispatch
+            else:
+                from dispatch4 import dispatch
             if not getattr(self, "_r4_logged", False):
                 print("R4_ROUTE_ACTIVE",num_tokens,flush=True)
                 self._r4_logged=True

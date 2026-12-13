@@ -543,6 +543,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(mlp_compute_input.hidden_states)
             return hidden_states, out_scale
 
+        if (not torch.compiler.is_compiling() and not self.use_expert_weight_list
+                and group_list_type == 1 and hasattr(group_list, "_r6_tagged")
+                and hidden_states.shape[1] == 2048 and hidden_states.dtype == torch.int8):
+            group_list = group_list._r6_tagged
+            if not getattr(self, "_r6_g1", False):
+                print("R6_GMM1",hidden_states.shape[0],flush=True)
+                self._r6_g1 = True
         hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
             weight=w1,
@@ -594,6 +601,14 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        if (not torch.compiler.is_compiling() and not self.use_expert_weight_list
+                and group_list_type == 1 and hasattr(group_list, "_r6_tagged")
+                and hidden_states.shape[1] == 512 and hidden_states.dtype == torch.int8
+                and hidden_states.shape[0] in (64512,65536)):
+            group_list = group_list._r6_tagged
+            if not getattr(self, "_r6_g2", False):
+                print("R6_GMM2",hidden_states.shape[0],flush=True)
+                self._r6_g2 = True
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w2,

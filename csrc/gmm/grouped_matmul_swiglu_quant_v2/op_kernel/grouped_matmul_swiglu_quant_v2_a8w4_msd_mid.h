@@ -181,11 +181,43 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
         mnConfig.k = gmmSwigluQuantV2BaseParams->K; // tilingData
         mnConfig.n = gmmSwigluQuantV2BaseParams->N; // tilingData
         mnConfig.blockDimN = Ceil(mnConfig.n, mnConfig.singleN);
+        const uint64_t tag=static_cast<uint64_t>(groupListGM.GetValue(0));
+        if ((tag>>48)==0x6d6fU && gmmSwigluQuantV2BaseParams->groupListType==1
+            && mnConfig.singleM==128 && mnConfig.singleN==256
+            && mnConfig.n==1024 && mnConfig.k==2048) {
+            const uint32_t lo=workspaceSplitLoopIdx*gmmSwigluQuantV2BaseParams->mLimit;
+            const uint32_t hi=lo+gmmSwigluQuantV2BaseParams->mLimit;
+            const uint32_t nt=(tag>>32)&0xffffU;
+            uint32_t left=0, right=nt;
+            while(left<right){
+                uint32_t probe=(left+right)/2;
+                uint32_t w=groupListGM.GetValue(256+probe);
+                if((w & 65535U)+((w>>24)&127U)<=lo) left=probe+1;
+                else right=probe;
+            }
+            mnConfig.mIdx=0;
+            mnConfig.blockDimM=1;
+            mnConfig.nIdx=coreIdx%4;
+            for (uint32_t t=left+coreIdx/4; t<nt; t+=gmmSwigluQuantV2BaseParams->coreNum/4){
+                const uint32_t w=groupListGM.GetValue(256+t);
+                const uint32_t row=w&65535U;
+                if (row>=hi) break;
+                const uint32_t end=row+((w>>24)&127U);
+                const uint32_t base=row>lo ? row : lo;
+                mnConfig.m=((end<hi?end:hi)-base)*2;
+                mnConfig.xBaseOffset=(base-lo)*2*mnConfig.k;
+                mnConfig.yBaseOffset=(base-lo)*2*mnConfig.n;
+                mm.SetOrgShape(mnConfig.m,mnConfig.n,mnConfig.k);
+                MMCompute((w>>16)&255U,mnConfig,workspaceSplitConfig);
+            }
+            return;
+        }
+
         int32_t prevSplitValue = workspaceSplitLoopIdx * workspaceSplitConfig.notLastTaskSize;
         int32_t totalTmp = 0;
         if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
             for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertStartIndex; i++) {
-                totalTmp += groupListGM.GetValue(i);
+                totalTmp += static_cast<int32_t>(groupListGM.GetValue(i));
             }
         }
         for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex, preCount = 0;
@@ -193,9 +225,9 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
             UpdateMnConfig(mnConfig);
             int32_t currSplitValue = 0;
             if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-                currSplitValue = static_cast<int32_t>(groupListGM.GetValue(groupIdx));
+                currSplitValue = static_cast<int32_t>(static_cast<int32_t>(groupListGM.GetValue(groupIdx)));
             } else {
-                totalTmp += static_cast<int32_t>(groupListGM.GetValue(groupIdx));
+                totalTmp += static_cast<int32_t>(static_cast<int32_t>(groupListGM.GetValue(groupIdx)));
                 currSplitValue = totalTmp;
             }
             currSplitValue = currSplitValue > (workspaceSplitLoopIdx + 1) * gmmSwigluQuantV2BaseParams->mLimit ?
@@ -267,7 +299,7 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::MMCompute(uint32_t groupIdx, M
                 weightSlice = weightGM[weightOffset + loopK * quantGroupSize * gmmSwigluQuantV2BaseParams->N];
             }
         }
-        if (mnConfig.blockDimM == 1) {
+        if (mnConfig.blockDimM == 1 && ((static_cast<uint64_t>(groupListGM.GetValue(0))>>48)!=0x6d6fU || workspaceSplitConfig.M<=32768)) {
             weightSlice.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         }
         mm.SetTensorB(weightSlice);
