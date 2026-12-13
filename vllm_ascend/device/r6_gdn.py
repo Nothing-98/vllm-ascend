@@ -2,6 +2,7 @@
 """Qwen4 A3 eager BF16 GDN. Every worker owns whole VK-state heads."""
 from functools import lru_cache
 import ctypes as ct
+import os
 
 import torch
 
@@ -53,7 +54,14 @@ def try_r6(path, q, k, v, g, beta, state, meta, z, norm, out):
         return None
     state = state.contiguous()
     gc = g.transpose(1, 2).float().contiguous()
-    bc = beta.bfloat16().transpose(1, 2).float().contiguous()
+    if (beta.dtype == torch.float32 and beta.stride(1) == 1 and g.stride(1) == 1
+            and os.getenv("QWEN4_R7_GDN_HEADFIRST_GB") == "1"):
+        bc = beta.transpose(1, 2).contiguous()
+        if not getattr(try_r6, "direct_seen", False):
+            print("GDN_HEAD_FIRST_GATES", n, flush=True)
+            try_r6.direct_seen = True
+    else:
+        bc = beta.bfloat16().transpose(1, 2).float().contiguous()
     qh, kh, _, _, _, decay, w, u, _ = f.chunk_gated_delta_rule_fwd_prepare(
         q, k, v, gc, bc, cu_seqlens=cu, chunk_indices=ids, chunk_size=64,
         use_qk_l2norm_in_kernel=True, output_a=False)

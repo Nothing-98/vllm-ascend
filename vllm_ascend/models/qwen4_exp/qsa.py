@@ -2266,6 +2266,33 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def write_mtp_cache(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
+        if (os.getenv("QWEN4_R7_MTP_KV_ONLY") == "1" and self.is_mtp_qsa
+                and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+                and self.hisparse_cache is None and not self.fuse_indexer_projection
+                and not torch.compiler.is_compiling() and hidden_states.device.type == "npu"
+                and not torch.npu.is_current_stream_capturing()
+                and hidden_states.dtype == torch.bfloat16 and hidden_states.shape[-1] == 2048
+                and self.num_kv_heads == 2 and self.head_dim == 256):
+            from .mtp_kv_projection import project_kv, check_projection
+            meta = get_forward_context().attn_metadata
+            main = meta.get(self.layer_name) if isinstance(meta, dict) else None
+            if (main is not None and main.num_actual_tokens == hidden_states.shape[0]
+                    and getattr(main, "pcp_context", None) is None):
+                fields = project_kv(self, positions, hidden_states)
+                if fields is not None:
+                    n = len(hidden_states)
+                    seen = getattr(self, "_mtp_kv_seen", set())
+                    if n not in seen:
+                        if os.getenv("QWEN4_CHECK_MTP_KV") == "1":
+                            check_projection(self, positions, hidden_states, fields)
+                        print("MTP_KV_PROJECTION_ACTIVE", n, flush=True)
+                        seen.add(n)
+                        self._mtp_kv_seen = seen
+                    key, value, index_key = fields
+                    self._run_qsa(hidden_states, positions, key, key, value, key,
+                                  projected_index_query=index_key, projected_index_key=index_key,
+                                  cache_only=True)
+                    return
         if (
             layer_kv_format(self) is QSAKVCacheFormat.BF16
             and getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is QSAIndexerFormat.BF16

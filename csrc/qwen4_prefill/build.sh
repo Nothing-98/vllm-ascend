@@ -8,7 +8,7 @@ out=$(realpath -m "${1:?pass a fresh output directory}")
 : "${FLA_ROOT:?set FLA_ROOT to the installed fla_npu ascendc directory}"
 mkdir "$out"
 cp "$src/r4route/dispatch4.py" "$out/"
-for spec in r4conv/exact:exact r4route/route4:route4 unperm:w2048 fuse:f2048 r6safe:r6safe; do
+for spec in r4conv/exact:exact r4route/route4:route4 unperm:w2048 fuse:f2048 r6safe:r6safe hc_residual_header:hc_residual_header; do
     bisheng -O2 -fPIC -shared -xasc --npu-arch=dav-2201 "$src/${spec%:*}.asc" \
         -o "$out/${spec#*:}.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
 done

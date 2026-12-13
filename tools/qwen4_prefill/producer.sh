@@ -34,6 +34,17 @@ for f in "$b"/{route4,r6safe,w2048,f2048,exact}.so "$b/qli/op_api/lib/libcust_op
     "$QWEN4_R4_C8_POOL_LIB" "$QWEN4_R6_GDN_PERSISTENT_NORM" "$QWEN4_R6_COMPRESS_SO"; do
     [[ -s "$f" ]] || { echo "Missing $f" >&2; exit 1; }
 done
+# Optional direct-input TextGR requires the matching private kernel pair.
+if [[ ${QWEN4_HC_DIRECT_ABI:-0} == 1 ]]; then
+    export QWEN4_HC_HEADER_LIBRARY="$b/hc_residual_header.so"
+    test -s "$QWEN4_HC_HEADER_LIBRARY"
+    obj="$b/opp/TextGatedResidual_ff641c55446781e709503cdf235f26be.o"
+    expected=a229d47b04899c7bb04a8509d1bf2c8b34bd2c78cee75ead32040ae2873665b8
+    [[ $(sha256sum "$obj" | cut -d' ' -f1) == "$expected" ]] || {
+        echo "Incompatible TextGR binary for direct residual inputs" >&2
+        exit 1
+    }
+fi
 export PERF_BUILTIN="$builtin_root" PERF_OPP="$b/opp"
 exec unshare -m --propagation private bash -eu -c '
     bind_pair() {

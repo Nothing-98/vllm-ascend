@@ -75,3 +75,17 @@ The R059 arms used identical GSM8K-derived Chat prompts, automatic HND allocatio
 The measured candidate matched 3370 tensor hashes and 12 full-vocabulary logits. Long-context retrieval passed 10/10. The paired GSM8K run scored 1267/1319 with identical text for 1319/1319 requests and zero request errors. Both sides had one length limit and one replacement character. Decoder concurrency was 2 at midpoint and 2 at peak. MTP accepted 173743 of 271278 drafted tokens.
 
 Union16 BF16 and INT8 failed the long-context logits gate. The widened variant was replay-only. Full gate quantization, wider TopK and short scheduling are not enabled. Do not extrapolate these measurements to other shapes, SDKs or weights.
+
+## V4 prefill experiments
+
+Start with the R6 producer environment. Enable the following flags only on P before invoking `producer.sh`. Leave them unset for the R6 path.
+
+| Flag set to 1 | Effect and constraints |
+| --- | --- |
+| QWEN4_R7_MTP_KV_ONLY | A2 projects only K, V and index K for cache-only W8A8 MTP. Set QWEN4_CHECK_MTP_KV=1 for reference comparisons during validation only. |
+| QWEN4_HC_DIRECT_ABI | A3 uses the private TextGR direct-input ABI. Requires the matching external .o and .json pair in opp and hc_residual_header.so from build.sh. The launcher checks the object digest. Revert the pair when disabling this flag. |
+| QWEN4_R7_QSA_GLUE_FUSED | A4 restores historical C8 pages and clears fresh pages on single-request layouts. |
+| QWEN4_COMPACT_HISTORY_PAGES | A5 builds the single-request page map and translates slots on device. |
+| QWEN4_R7_GDN_HEADFIRST_GB | A5 writes GDN gates in head-major order, retaining the BF16 rounding of beta. |
+
+The strict group excludes the 4608 scheduler experiment and Union-16 INT8 attention. Run pure prefill with two concurrent requests, max_tokens=1 and an empty prefix cache for each pair. Do not infer whole-model speedup from individual kernel timings.

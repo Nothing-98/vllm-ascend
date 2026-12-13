@@ -71,8 +71,8 @@ def _read_history(h, slot, init, prev, blocks, stride):
 
 
 @triton.jit
-def _finish(x, ba, history, slot, a_log, dt_bias, g, beta, rows, blocks, stride,
-            SX:tl.constexpr, SB:tl.constexpr, RAW:tl.constexpr):
+def _gdn_conv_history_decay_beta(x, ba, history, slot, a_log, dt_bias, g, beta, rows, blocks, stride,
+            SX:tl.constexpr, SB:tl.constexpr, RAW:tl.constexpr, HEAD_FIRST:tl.constexpr):
     pid = tl.program_id(0)
     if pid < 24:
         i = pid*1024 + tl.arange(0,1024)
@@ -93,9 +93,14 @@ def _finish(x, ba, history, slot, a_log, dt_bias, g, beta, rows, blocks, stride,
         decay = -tl.exp(log[None, :]) * tl.where(a > 20, a, tl.log(1 + tl.exp(a)))
         if not RAW:
             b = tl.sigmoid(b)
-        dst = tok[:, None] * 32 + h[None, :]
-        tl.store(g + dst, decay, tok[:, None] < rows)
-        tl.store(beta + dst, b.to(tl.bfloat16), tok[:, None] < rows)
+        if HEAD_FIRST:
+            dst = h[:, None] * rows + tok[None, :]
+            tl.store(g + dst, tl.trans(decay), tok[None, :] < rows)
+            tl.store(beta + dst, tl.trans(b.to(tl.bfloat16).to(tl.float32)), tok[None, :] < rows)
+        else:
+            dst = tok[:, None] * 32 + h[None, :]
+            tl.store(g + dst, decay, tok[:, None] < rows)
+            tl.store(beta + dst, b.to(tl.bfloat16), tok[:, None] < rows)
 
 
 @functools.lru_cache
@@ -130,8 +135,14 @@ def strided_conv_gate(x, ba, weight, history, slot, init, a_log, dt_bias, raw=Fa
         _read_history[(24,)](history,slot,init,prev,history.shape[0],history.stride(0))
         _conv(library)(torch.npu.current_stream().npu_stream,x.data_ptr(),weight.data_ptr(),
                        prev.data_ptr(),out.data_ptr(),rows,x.stride(0))
-        _finish[(24+triton.cdiv(rows,32),)](x,ba,history,slot,a_log,dt_bias,g,beta,rows,
-            history.shape[0],history.stride(0),x.stride(0),ba.stride(0),raw)
+        direct = (not raw and rows % 64 == 0 and os.getenv("QWEN4_R7_GDN_HEADFIRST_GB") == "1")
+        if direct:
+            g = g.view(1,32,rows)
+            beta = torch.empty_like(g)
+        _gdn_conv_history_decay_beta[(24+triton.cdiv(rows,32),)](x,ba,history,slot,a_log,dt_bias,g,beta,rows,
+            history.shape[0],history.stride(0),x.stride(0),ba.stride(0),raw,direct)
+        if direct:
+            return out,g.transpose(1,2),beta.transpose(1,2)
         return out,g,beta
     bc = 128
     _strided_conv_gate[(triton.cdiv(rows, bt), 8192 // bc + 1)](

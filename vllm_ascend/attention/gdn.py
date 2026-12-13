@@ -1361,6 +1361,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         scatter_ssm_states_(ssm_state, prefill_state_indices, final_r6)
                         maybe_save_kv_layer_to_connector(self.prefix, [])
                         return
+                if wp5_gates is not None and beta_non_spec.dtype == torch.float32:
+                    beta_non_spec = beta_non_spec.bfloat16().contiguous()
+                    g_non_spec = g_non_spec.contiguous()
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,

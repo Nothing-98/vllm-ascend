@@ -123,12 +123,24 @@ def _textgr_decomposed_mix(
 
 
 @lru_cache(maxsize=1)
+def _hc_direct_abi():
+    # Latch this at weight packing so that runtime flag changes cannot
+    # dispatch a pointer descriptor to the older packed-payload kernel.
+    return os.getenv("QWEN4_HC_DIRECT_ABI") == "1"
+
+
+@lru_cache(maxsize=1)
 def _r4_private_nz():
     if os.getenv("QWEN4_R4_TEXTGR") != "1":
         return False
     obj = Path("/usr/local/Ascend/cann/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910_93/"
                "ops_transformer/text_gated_residual/TextGatedResidual_ff641c55446781e709503cdf235f26be.o")
-    if hashlib.sha256(obj.read_bytes()).hexdigest() != "6288ac2834e3d12eb489403837069066249325f87eb53336b1bd5fc90927f75e":
+    expected = (
+        "a229d47b04899c7bb04a8509d1bf2c8b34bd2c78cee75ead32040ae2873665b8"
+        if _hc_direct_abi()
+        else "6288ac2834e3d12eb489403837069066249325f87eb53336b1bd5fc90927f75e"
+    )
+    if hashlib.sha256(obj.read_bytes()).hexdigest() != expected:
         raise RuntimeError("Private TextGR kernel and NZ weights must be loaded together")
     return True
 
@@ -366,13 +378,32 @@ class AscendTextGatedResidual(GatedResidual):
             self._textgr_gamma.dtype==torch.float32 and self._textgr_gamma.numel()==8192 and
             all(x.dtype==torch.bfloat16 for x in (prev_block_output,prev_injection,hidden_states))):
             # Private nZ ABI. Keep the allocation alive through the stream-ordered call.
-            pack = torch.empty(8200+t*1032,dtype=torch.float32,device=hidden_states.device)
-            if not hasattr(self,"_r6_gamma"):
-                self._r6_gamma=torch.cat([self._textgr_gamma.new_tensor([-8191.,-4093.,0.,0.,0.,0.,0.,0.]),self._textgr_gamma.reshape(-1)])
-            pack[:8200].copy_(self._r6_gamma)
-            payload=pack[8200:].view(torch.bfloat16).view(t,2064)
-            payload[:,:2048].copy_(prev_block_output)
-            payload[:,2048:2052].copy_(prev_injection)
+            header_so = os.getenv("QWEN4_HC_HEADER_LIBRARY")
+            if (header_so and _hc_direct_abi() and _r4_private_nz()
+                    and prev_block_output.shape == (t, 2048) and prev_block_output.is_contiguous()
+                    and prev_injection.shape == (t, 4) and prev_injection.stride(1) == 1
+                    and 4 <= prev_injection.stride(0) <= 65536 and self._textgr_gamma.is_contiguous()
+                    and prev_injection.dtype == prev_block_output.dtype == torch.bfloat16
+                    and hidden_states.device == prev_injection.device == prev_block_output.device == self._textgr_gamma.device):
+                import ctypes
+                if not hasattr(self, "_write_hc_header"):
+                    writer = ctypes.CDLL(header_so).invoke
+                    writer.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_uint32]
+                    writer.restype = None
+                    self._write_hc_header = writer
+                pack = torch.empty(8200, dtype=torch.float32, device=hidden_states.device)
+                self._write_hc_header(torch.npu.current_stream().npu_stream, pack.data_ptr(),
+                                      self._textgr_gamma.data_ptr(), prev_block_output.data_ptr(),
+                                      prev_injection.data_ptr(), prev_injection.stride(0))
+                logger.info_once("HC_RESIDUAL_DIRECT_INPUTS active")
+            else:
+                pack = torch.empty(8200+t*1032,dtype=torch.float32,device=hidden_states.device)
+                if not hasattr(self,"_r6_gamma"):
+                    self._r6_gamma=torch.cat([self._textgr_gamma.new_tensor([-8191.,-4093.,0.,0.,0.,0.,0.,0.]),self._textgr_gamma.reshape(-1)])
+                pack[:8200].copy_(self._r6_gamma)
+                payload=pack[8200:].view(torch.bfloat16).view(t,2064)
+                payload[:,:2048].copy_(prev_block_output)
+                payload[:,2048:2052].copy_(prev_injection)
             down,up,gate=self._r4_packed
             y=torch.ops.cann_ops_transformer.text_gated_residual(hidden_states.unsqueeze(0),
                 down,up,w_gate=gate,channels=self.hc_count,gamma=pack[:8192],

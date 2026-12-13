@@ -314,6 +314,93 @@ def _restore_int8_pages(
                         tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16), mask=mask_2d)
 
 
+@triton.jit(
+    do_not_specialize=(
+        "k_page_stride",
+        "v_page_stride",
+        "ks_page_stride",
+        "ks_head_stride",
+        "total_tiles",
+        "num_out_pages",
+    )
+)
+def _restore_int8_history_zero_fresh_pages(
+    pages,
+    restore_indices,
+    k,
+    v,
+    ks,
+    vs,
+    out_k,
+    out_v,
+    k_page_stride,
+    v_page_stride,
+    ks_page_stride,
+    ks_head_stride,
+    total_tiles,
+    num_out_pages,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    COL_BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
+    HND: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ROWS: tl.constexpr,
+    USE_RESTORE_INDICES: tl.constexpr,
+    history_count,
+):
+    tiles_per_page: tl.constexpr = PAGE_SIZE // ROWS
+    col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
+    row_offs = tl.arange(0, ROWS)
+    col_arange = tl.arange(0, COL_BLOCK)
+    row_stride: tl.constexpr = DIM if HND else HEADS * DIM
+    head_stride: tl.constexpr = PAGE_SIZE * DIM if HND else DIM
+
+    for tile in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
+        head = tile % HEADS
+        page_tile = tile // HEADS
+        dest_slot = page_tile // tiles_per_page
+        restored = tl.load(restore_indices + dest_slot, mask=dest_slot<history_count, other=-1)
+        dest_page = dest_slot.to(tl.int64)
+        if (dest_page >= 0) & (dest_page < num_out_pages):
+            src_page = tl.load(pages + dest_page).to(tl.int64)
+            if (src_page < 0) | (restored < 0):
+                offset = (page_tile % tiles_per_page)*ROWS*row_stride + head*head_stride
+                dest_base = dest_page * PAGE_SIZE * HEADS * DIM + offset
+                for ct in range(col_tiles):
+                    cols = ct * COL_BLOCK + col_arange
+                    offs_2d = row_offs[:, None] * row_stride + cols[None, :]
+                    zero = tl.full((ROWS,COL_BLOCK),0.0,tl.bfloat16)
+                    tl.store(out_k+dest_base+offs_2d,zero)
+                    tl.store(out_v+dest_base+offs_2d,zero)
+            else:
+                row_start = (page_tile % tiles_per_page) * ROWS
+                rows = row_start + row_offs
+                k_scale = tl.load(ks + src_page * ks_page_stride + head * ks_head_stride + rows)[:, None]
+                offset = row_start * row_stride + head * head_stride
+                k_tile_base = src_page * k_page_stride + offset
+                v_tile_base = src_page * v_page_stride + offset
+                dest_base = dest_page * PAGE_SIZE * HEADS * DIM + offset
+
+                for ct in range(col_tiles):
+                    cols = ct * COL_BLOCK + col_arange
+                    offs_2d = row_offs[:, None] * row_stride + cols[None, :]
+                    if EVEN_DIM:
+                        kc = tl.load(k + k_tile_base + offs_2d).to(tl.float32)
+                        tl.store(out_k + dest_base + offs_2d, (kc * k_scale).to(tl.bfloat16))
+                        vs_row = tl.load(vs + head * DIM + cols)[None, :]
+                        vc = tl.load(v + v_tile_base + offs_2d).to(tl.float32)
+                        tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16))
+                    else:
+                        cmask = cols < DIM
+                        mask_2d = cmask[None, :]
+                        kc = tl.load(k + k_tile_base + offs_2d, mask=mask_2d, other=0).to(tl.float32)
+                        tl.store(out_k + dest_base + offs_2d, (kc * k_scale).to(tl.bfloat16), mask=mask_2d)
+                        vs_row = tl.load(vs + head * DIM + cols, mask=cmask, other=0.0)[None, :]
+                        vc = tl.load(v + v_tile_base + offs_2d, mask=mask_2d, other=0).to(tl.float32)
+                        tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16), mask=mask_2d)
+
+
 def _mark_pages_vectorized(
     indices: torch.Tensor,
     positions: torch.Tensor,
@@ -587,18 +674,23 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if v_scale.stride(-1) != 1 or v_scale.stride(0) != dim:
         v_scale = v_scale.contiguous()
 
-    if restore_indices is not None:
+    prefix = (dim == 256 and heads == 2 and getattr(restore_indices,"_qsa_history_prefix",False))
+    if restore_indices is not None and not prefix:
         out_k, out_v = current_k.new_zeros(shape), current_v.new_zeros(shape)
     else:
         out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
     rows = min(_RESTORE_INT8_ROWS, page_size)
     restore_count = num_pages if restore_indices is None else restore_indices.numel()
+    if prefix:
+        history_count = restore_count
+        restore_count = num_pages
     cores = _vector_core_count()
     col_block = _pick_col_block(dim)
     even_dim = dim % col_block == 0
     if restore_count:
         total_tiles = restore_count * heads * (page_size // rows)
-        _restore_int8_pages[(min(total_tiles, cores),)](
+        kernel = _restore_int8_history_zero_fresh_pages if prefix else _restore_int8_pages
+        kernel[(min(total_tiles, cores),)](
             pages,
             restore_indices if restore_indices is not None else pages,
             k,
@@ -621,6 +713,7 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             ROWS=rows,
             HND=hnd,
             USE_RESTORE_INDICES=restore_indices is not None,
+            **({"history_count":history_count} if prefix else {}),
         )
     if fresh_rows:
         _scatter_current[(min(fresh_rows * heads, cores),)](
