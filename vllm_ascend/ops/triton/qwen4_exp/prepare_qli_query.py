@@ -2,6 +2,7 @@
 """INT8 C8 query quantization and head padding for Qwen4Exp LightningIndexerV2."""
 
 import math
+import os
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -12,7 +13,25 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
+# Keep prepared metadata and query storage on the same ABI for all worker steps.
+QLI_BACKEND = os.getenv("QWEN4_WP3_QLI", "default")
+QLI_V2_HEAD_TILES = {
+    "default": (4, 8, 16, 32, 64),
+    "cann64": (64,),
+    "plugin32": (32, 64),
+    "plugin64": (64,),
+}[QLI_BACKEND]
+
+
+def int8_qli_ops():
+    if QLI_BACKEND.startswith("plugin"):
+        return (torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata,
+                torch.ops._C_ascend.npu_quant_lightning_indexer_v2)
+    ops = torch.ops.cann_ops_transformer
+    return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+
+
 QLI_V2_MAX_QUERY_HEADS = 64
 _MAX_HEAD_BLOCK = 16
 

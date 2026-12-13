@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import os
 from functools import lru_cache, wraps
 from inspect import signature
 
@@ -767,6 +768,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_out: torch.Tensor | None = None,
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
+        wp5_packed: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -885,6 +887,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not exchange_conv_state
         )
         decode_conv_qkv = None
+        wp5_gates = None
 
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
@@ -968,19 +971,30 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         cache_indices_opt = cache_indices_opt[num_decodes:]
                         if initial_state_mode_opt is not None:
                             initial_state_mode_opt = initial_state_mode_opt[num_decodes:]
-                    mixed_qkv_non_spec_output = causal_conv1d_fn(
-                        mixed_qkv_non_spec,
-                        conv_weights_T,
-                        self.conv1d.bias,
-                        conv_states=self_kv_cache[0],
-                        query_start_loc=query_start_loc_opt,
-                        cache_indices=_normalize_causal_cache_indices(cache_indices_opt),
-                        has_initial_state=initial_state_mode_opt,
-                        activation="silu" if self.activation else None,
-                        pad_slot_id=PAD_SLOT_ID,
-                        null_block_id=0,
-                        head_num=conv_head_num,
-                    )
+                    if wp5_packed is not None:
+                        from vllm_ascend.ops.triton.qwen4_exp.wp5_conv import strided_conv_gate
+
+                        conv_out, decay, beta = strided_conv_gate(
+                            *wp5_packed, conv_weights_T, self_kv_cache[0],
+                            _normalize_causal_cache_indices(cache_indices_opt), initial_state_mode_opt,
+                            self.A_log, self.dt_bias,
+                        )
+                        mixed_qkv_non_spec_output = conv_out
+                        wp5_gates = decay, beta
+                    else:
+                        mixed_qkv_non_spec_output = causal_conv1d_fn(
+                            mixed_qkv_non_spec,
+                            conv_weights_T,
+                            self.conv1d.bias,
+                            conv_states=self_kv_cache[0],
+                            query_start_loc=query_start_loc_opt,
+                            cache_indices=_normalize_causal_cache_indices(cache_indices_opt),
+                            has_initial_state=initial_state_mode_opt,
+                            activation="silu" if self.activation else None,
+                            pad_slot_id=PAD_SLOT_ID,
+                            null_block_id=0,
+                            head_num=conv_head_num,
+                        )
                     mixed_qkv_non_spec = mixed_qkv_non_spec_output
         elif attn_metadata.num_decodes > 0:
             non_spec_causal_conv1d_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
@@ -1284,7 +1298,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
-            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
+            if wp5_gates is not None:
+                g_non_spec, beta_non_spec = wp5_gates
+            elif not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
                 # decode, prefill reuses the suffix of the ordinary gates.
                 assert g_non_spec is not None and beta_non_spec is not None
@@ -1551,6 +1567,40 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     return None
 
 
+def _wp5_single_prefill(layer, x, ba, meta):
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    # Never dispatch mixed batches, graph padding, speculative rows, or PCP.
+    if not isinstance(meta, GDNAttentionMetadata):
+        return False
+    if (meta.num_prefills != 1 or meta.num_decodes or meta.num_spec_decodes
+            or meta.checkpoint is not None or meta.non_spec_prefill_metadata is None
+            or x.shape[0] < 128 or meta.num_actual_tokens != x.shape[0]
+            or get_pcp_group().world_size != 1 or layer.tp_size != 1
+            or layer.num_k_heads != 16 or layer.num_v_heads != 32
+            or layer.head_v_dim != 128 or layer.head_k_dim != 128
+            or layer.conv1d.bias is not None or not layer.activation
+            or getattr(layer, "_ascend_internal_checkpoint_enabled", False)
+            or get_ascend_device_type() != AscendDeviceType.A3):
+        return False
+    conv = meta.non_spec_prefill_metadata.causal_conv1d
+    cache = layer.kv_cache[0]
+    return (
+        x.dtype == ba.dtype == cache.dtype == torch.bfloat16
+        and x.shape == (meta.num_actual_tokens, 12288) and ba.shape == (x.shape[0], 64)
+        and x.stride(-1) == ba.stride(-1) == 1
+        and cache.ndim == 3 and cache.shape[1] >= 3 and cache.shape[2] == 8192
+        and cache.stride()[1:] == (8192, 1)
+        and conv.initial_state_mode is not None and conv.initial_state_mode.numel() == 1
+        and conv.cache_indices is not None and conv.cache_indices.numel() == 1
+        and conv.initial_state_mode.device == conv.cache_indices.device == x.device
+        and conv.cache_indices.dtype in (torch.int32, torch.int64)
+        and layer.dt_bias is not None and layer.dt_bias.is_contiguous() and layer.A_log.is_contiguous()
+        and _get_packed_conv_weights(layer).shape == (4, 8192)
+    )
+
+
 @eager_break_during_capture
 def qwen_gdn_packed_attention_core_norm_with_output(
     mixed_qkvz: torch.Tensor,
@@ -1561,6 +1611,18 @@ def qwen_gdn_packed_attention_core_norm_with_output(
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    if os.getenv("QWEN4_WP5_CONV") == "1":
+        metadata = get_forward_context().attn_metadata
+        meta = metadata.get(layer_name) if isinstance(metadata, dict) else None
+        if _wp5_single_prefill(layer, mixed_qkvz, mixed_ba, meta):
+            # The packed op's is_prefill argument is False even on long chunks.
+            # Rely on live metadata. Every output row is initialized by norm.
+            z = mixed_qkvz[:, qkv_width:].view(-1, 32, 128)
+            layer._forward_core(
+                mixed_qkvz[:, :qkv_width], mixed_ba[:, :32], mixed_ba[:, 32:],
+                core_attn_out, z=z, wp5_packed=(mixed_qkvz, mixed_ba),
+            )
+            return
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,

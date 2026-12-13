@@ -17,7 +17,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import int8_qli_ops, qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
@@ -353,7 +353,8 @@ class Qwen4ExpPreparedInputAdapter:
         cu_q_clamped = query_start_loc.clamp_max(live_rows)
         compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
         residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
-        generated = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+        metadata_op, _ = int8_qli_ops()
+        generated = metadata_op(
             num_heads_q,
             1,
             head_dim,

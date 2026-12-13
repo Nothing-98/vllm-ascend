@@ -19,6 +19,7 @@ from copy import copy
 from typing import Any
 
 import regex as re
+from vllm_ascend.mtp_prefill import cache_only
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -238,6 +239,17 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         layer = self.layers[current_step_idx]
+        if (
+            not torch.compiler.is_compiling() and cache_only.get() and self.num_mtp_layers == 1 and spec_step_idx == 0
+            and intermediate_tensors is None and get_pp_group().is_last_rank
+            and not self.use_hc_sequence_parallel and not layer.use_hc_sequence_parallel
+            and layer.ple is None and layer.layer_type == "indexed_attention"
+            and getattr(layer.self_attn, "can_write_mtp_cache", lambda: False)()
+        ):
+            _, block_input, _ = layer.attn_hyper_connection.mix(hidden_states)
+            layer.self_attn.write_mtp_cache(positions, block_input)
+            # The parent returns before sampling or persisting draft hidden states.
+            return hidden_states[:, :hidden_size], hidden_states
         # Match the upstream transport contract: the drafter boundary is
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel:

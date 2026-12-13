@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
@@ -36,6 +38,27 @@ _MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MXFP8_GROUP_SIZE
 _INDEXER_SMALL_TILE_ROWS = 8
 _INDEXER_LARGE_TILE_ROWS = 32
 _INDEXER_LARGE_TILE_THRESHOLD = 1024
+
+
+@triton.jit
+def _pack_qsa_tile(blocks, positions, lengths, mapping, out, nrows, nreq,
+                   stride_src, stride_dst, TILE: tl.constexpr):
+    # Compact 512 IDs followed by three raw tail tokens. Keep the main
+    # 2-D transfer rectangular instead of gathering with clamped columns.
+    r = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    mask = r < nrows
+    req = tl.load(mapping + r, mask, other=-1)
+    pos = tl.load(positions + r, mask, other=-1) + 1
+    safe = tl.minimum(tl.maximum(req, 0), nreq - 1)
+    length = tl.load(lengths + safe, (req >= 0) & (req < nreq), other=0)
+    complete = tl.minimum(pos // 4, length // 4).to(tl.int32)
+    c = tl.arange(0, 512)[None, :]
+    groups = tl.load(blocks + r[:, None] * stride_src + c, mask[:, None], other=-1)
+    tl.store(out + r[:, None] * stride_dst + c, tl.where(c < complete[:, None], groups, -1), mask[:, None])
+    start = pos // 4 * 4
+    for j in tl.static_range(3):
+        value = tl.where(start + j < tl.minimum(pos, length), start + j, -1)
+        tl.store(out + r * stride_dst + 512 + j, value.to(tl.int32), mask)
 
 
 @triton.jit
@@ -503,6 +526,15 @@ def pack_qsa_group_indices_npu(
             BLOCK_SIZE=block_size,
             USE_SOURCE_ROW_MAP=source_row_map is not None,
             num_warps=4,
+        )
+        return out
+    if (os.getenv("QWEN4_WP4_TILE_PACK") == "1" and block_topk == 512 and compress_ratio == 4
+            and block_indices.stride(1) == out.stride(1) == 1 and sequence_lengths.numel()
+            and all(x.is_contiguous() for x in (query_positions, token_to_req, sequence_lengths))):
+        rows = block_indices.shape[0]
+        _pack_qsa_tile[(triton.cdiv(rows, 8),)](
+            block_indices, query_positions, sequence_lengths, token_to_req, out, rows, sequence_lengths.numel(),
+            block_indices.stride(0), out.stride(0), TILE=8, num_warps=1,
         )
         return out
     _pack_qsa_group_indices_kernel[(block_indices.shape[0],)](

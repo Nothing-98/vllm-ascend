@@ -695,6 +695,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -739,7 +740,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             pcp_payload=indexer_pcp_payload,
         )
 
-        if self.skip_topk:
+        if self.skip_topk or cache_only:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
@@ -1952,17 +1953,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
             return super().forward(positions, hidden_states)
-        projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
-            self.qkv_proj, self.indexer.index_qk_proj
-        )
-        if not self.fuse_indexer_projection and (
-            self.hisparse_cache is not None
-            or not self.attn_output_gate
-            or not use_qsa_hotpath()
-            or hidden_states.device.type != "npu"
-            or not can_share_qsa_quant_input(hidden_states)
-            or not projection_eligible
-        ):
+        if not self._use_shared_projection(hidden_states):
             return super().forward(positions, hidden_states)
 
         rows = hidden_states.shape[0]
@@ -2224,6 +2215,53 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
         return key_cache.ndim == 4 and key_cache.shape[2] == 1 and key_cache.shape[3] == row_width
 
+    def _use_shared_projection(self, hidden_states: torch.Tensor) -> bool:
+        projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
+            self.qkv_proj, self.indexer.index_qk_proj
+        )
+        return self.fuse_indexer_projection or not (
+            self.hisparse_cache is not None
+            or not self.attn_output_gate
+            or not use_qsa_hotpath()
+            or hidden_states.device.type != "npu"
+            or not can_share_qsa_quant_input(hidden_states)
+            or not projection_eligible
+        )
+
+    def can_write_mtp_cache(self) -> bool:
+        return (
+            self.is_mtp_qsa and self.hisparse_cache is None
+            and layer_kv_format(self) in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.BF16)
+            and isinstance(get_forward_context().attn_metadata, dict)
+        )
+
+    def write_mtp_cache(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
+        if (
+            layer_kv_format(self) is QSAKVCacheFormat.BF16
+            and getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is QSAIndexerFormat.BF16
+            and self._use_shared_projection(hidden_states)
+        ):
+            output = hidden_states.new_empty((hidden_states.shape[0], self.num_heads, self.head_dim))
+            _qsa_shared_dynamic_quant_with_output(
+                hidden_states, positions, output, torch.empty_like(output), _encode_layer_name(self.layer_name),
+                cache_only=True,
+            )
+            return
+        if self.use_fused_qsa_prepare:
+            output = hidden_states.new_empty((hidden_states.shape[0], self.num_heads, self.head_dim))
+            qkv, _ = self.qkv_proj(hidden_states)
+            self._run_qsa(
+                hidden_states, positions, None, None, None, output,
+                qkv=qkv, gate=torch.empty_like(output), cache_only=True,
+            )
+            return
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v, _ = self._project_qkv_gate(qkv, positions)
+        query = q.view(-1, self.num_heads, self.head_dim)
+        key = k.view(-1, self.num_kv_heads, self.head_dim)
+        value = v.view(-1, self.num_kv_heads, self.head_dim)
+        self._run_qsa(hidden_states, positions, query, key, value, query, cache_only=True)
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -2239,6 +2277,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         index_projection: torch.Tensor | None = None,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
+        cache_only: bool = False,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -2307,7 +2346,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         can_fuse_main_store = (
-            not hisparse
+            not cache_only
+            and not hisparse
             and layer_kv_format(self) is QSAKVCacheFormat.BF16
             and self._can_fuse_main_kv_store(
                 write_key,
@@ -2340,6 +2380,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
+            cache_only=cache_only,
         )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -2360,6 +2401,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 self.impl.do_kv_cache_update(*cache_update_args)
             else:
                 self.impl.do_kv_cache_update(*cache_update_args, source_row_map=source_row_map)
+        if cache_only:
+            maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+            return
         # `impl` is the class patched onto the upstream module, so its method
         # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
@@ -2384,10 +2428,17 @@ def _qsa_shared_dynamic_quant_with_output(
     output: torch.Tensor,
     gate: torch.Tensor,
     layer_name: LayerNameType,
+    *,
+    cache_only: bool = False,
 ) -> None:
     # The activation and its scales live only within this opaque transaction.
     # The main and Indexer QBMM use the caller stream and their original weights.
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    run_qsa = layer._run_qsa
+    if cache_only:
+        from functools import partial
+
+        run_qsa = partial(run_qsa, cache_only=True)
     if layer.fuse_indexer_projection:
         fused_projection, _ = layer.qkv_proj(hidden_states)
         if (
@@ -2397,14 +2448,14 @@ def _qsa_shared_dynamic_quant_with_output(
             and not getattr(layer, "is_mtp_qsa", False)
             and layer._fused_prepare_rope_eligible(positions)
         ):
-            layer._run_qsa(
+            run_qsa(
                 hidden_states, positions, None, None, None, output, gate=gate, fused_projection=fused_projection
             )
         else:
             # Merged weights cannot fall back to upstream's original QKV layout.
             qkv, index_qk = fused_projection.split((layer.main_qkv_size, layer.index_qk_size), dim=-1)
             index_query, index_key = layer.indexer.prepare_projected_qk(index_qk, positions)
-            layer._run_qsa(
+            run_qsa(
                 hidden_states,
                 positions,
                 None,
@@ -2429,7 +2480,7 @@ def _qsa_shared_dynamic_quant_with_output(
         and layer._main_fused_norm_rope_eligible(qkv, positions)
     ):
         index_projection, _ = layer.indexer.index_qk_proj(prepared)
-        layer._run_qsa(
+        run_qsa(
             hidden_states,
             positions,
             None,
@@ -2442,7 +2493,7 @@ def _qsa_shared_dynamic_quant_with_output(
         )
         return
     if layer.use_fused_qsa_prepare:
-        layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
+        run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
     else:
         q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
         rows = hidden_states.shape[0]
@@ -2451,7 +2502,7 @@ def _qsa_shared_dynamic_quant_with_output(
         value = v.view(rows, layer.num_kv_heads, layer.head_dim)
         assert projected_gate is not None
         gate.copy_(projected_gate.view_as(gate))
-        layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
+        run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
 
 
 def _qsa_shared_dynamic_quant_fake(

@@ -41,6 +41,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
+from vllm_ascend.mtp_prefill import prefill_scope
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
@@ -573,7 +574,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         pad_size = getattr(self, "_lmhead_pad_size", None)
         if pad_size is not None and self._eplb_dummy_run:
             num_reqs = min(num_reqs, pad_size)
-        with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
+        with (
+            self._lmhead_pad_size_context(capture_num_reqs=num_reqs),
+            prefill_scope(self, cudagraph_runtime_mode == CUDAGraphMode.NONE, skip_sample),
+        ):
             # vLLM main forwards `skip_sample` so the drafter KV stays in sync
             # without sampling when num_speculative_tokens == 0.
             super()._prefill(

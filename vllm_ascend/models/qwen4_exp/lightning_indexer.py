@@ -19,7 +19,7 @@ from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import int8_qli_ops, prepare_qli_query
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
@@ -116,7 +116,7 @@ def _select_paged_tokens_int8_per_row(
     query_codes, query_scales, weights = prepare_qli_query(query)
     block_topk = token_topk // compress_ratio
     max_seqlen_k = request_table.shape[1] * key.shape[1]
-    ops = torch.ops.cann_ops_transformer
+    metadata_op, indexer_op = int8_qli_ops()
     cache_key = (
         _tensor_storage_signature(request_table),
         _tensor_storage_signature(token_to_req),
@@ -148,7 +148,7 @@ def _select_paged_tokens_int8_per_row(
             mask_mode=0,
             cmp_ratio=1,
         )
-        metadata = ops.quant_lightning_indexer_metadata(
+        metadata = metadata_op(
             query_codes.shape[1],
             1,
             _HEAD_DIM,
@@ -161,7 +161,7 @@ def _select_paged_tokens_int8_per_row(
         )
         if cache is not None:
             cache[cache_key] = (common, page_table, metadata)
-    groups, _ = ops.quant_lightning_indexer(
+    groups, _ = indexer_op(
         query_codes,
         key,
         weights,
@@ -370,9 +370,11 @@ def qsa_select_paged_tokens_lightning_v2(
     )
     block_topk = token_topk // compress_ratio
     ops = torch.ops.cann_ops_transformer
-    is_quant = int8_quantized or fp8_quantized
-    metadata_op = ops.quant_lightning_indexer_metadata if is_quant else ops.lightning_indexer_metadata
-    indexer_op = ops.quant_lightning_indexer if is_quant else ops.lightning_indexer
+    if int8_quantized:
+        metadata_op, indexer_op = int8_qli_ops()
+    else:
+        metadata_op = ops.quant_lightning_indexer_metadata if fp8_quantized else ops.lightning_indexer_metadata
+        indexer_op = ops.quant_lightning_indexer if fp8_quantized else ops.lightning_indexer
 
     metadata = getattr(attn_metadata, field, None)
     if metadata is None or rows != getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens):

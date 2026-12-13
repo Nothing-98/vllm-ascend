@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Ascend-friendly Qwen PLE short convolution."""
 
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -543,6 +545,32 @@ def ple_conv_spec(
     )
 
 
+@triton.jit
+def _ple_one_request_2d(X, State, W, Y, Outer, Ids, Qsl, Init, T, S0, S1, S2,
+                        C: tl.constexpr, M: tl.constexpr, N: tl.constexpr, NULL: tl.constexpr):
+    row = tl.program_id(0) * M + tl.arange(0, M)
+    col = tl.program_id(1) * N + tl.arange(0, N)
+    sid = tl.load(Ids).to(tl.int64)
+    valid = sid != NULL
+    use_history = valid & (tl.load(Init) != 0)
+    sid = tl.where(valid, sid, 0)
+    live = (row < tl.load(Qsl + 1)) & valid
+    acc = tl.zeros((M, N), tl.float32)
+    for k in tl.static_range(4):
+        src = row - (3 - k) * 3
+        x = tl.load(X + src[:, None] * C + col[None, :],
+                    ((src >= 0) & (row < T) & live)[:, None], 0)
+        if k != 3:
+            if tl.program_id(0) == 0:
+                hist = tl.load(State + sid * S0 + (src[:, None] + 9) * S1 + col[None, :] * S2,
+                               ((src < 0) & use_history)[:, None], 0)
+                x = tl.where((src < 0)[:, None], hist, x)
+        w = tl.load(W + k * C + col).to(tl.float32)
+        acc += x.to(tl.float32) * w[None, :]
+    _store_ple_conv_output(acc, Y, Outer, row[:, None], col[None, :], (row < T)[:, None],
+                           live[:, None], C, True)
+
+
 def ple_conv_prefill(
     inputs: torch.Tensor,
     residual: torch.Tensor,
@@ -582,32 +610,45 @@ def ple_conv_prefill(
     # Constexpr flags eliminate accesses to optional None arguments. Without a
     # token map, state_indices is an unused but device-resident placeholder.
     weights_by_tap = conv_weights.transpose(0, 1).contiguous()
-    _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
-        inputs,
-        conv_state,
-        weights_by_tap,
-        residual,
-        outer_residual,
-        state_indices,
-        query_start_loc,
-        has_initial_states,
-        token_indices if token_indices is not None else state_indices,
-        token_indices is not None,
-        num_reqs,
-        binary_search_iters,
-        state_idx_stride,
-        state_bs,
-        state_ws,
-        state_cs,
-        C=C,
-        BLOCK_C=BLOCK_C,
-        STATE_LEN=state_len,
-        DILATION=dilation,
-        KERNEL_SIZE=K,
-        FUSE_RESIDUAL=outer_residual is not None,
-        NULL_STATE_ID=NULL_BLOCK_ID,
-        num_warps=PLE_NUM_WARPS,
-    )
+    if (
+        os.getenv("QWEN4_WP7_PLE2D") == "1"
+        and num_reqs == 1 and token_indices is None and outer_residual is not None
+        and K == 4 and dilation == 3 and C == 8192 and T >= 16
+        and all(x.is_contiguous() and x.dtype == torch.bfloat16
+                for x in (inputs, residual, outer_residual))
+    ):
+        _ple_one_request_2d[(triton.cdiv(T, 16), C // 256)](
+            inputs, conv_state, weights_by_tap, residual, outer_residual, state_indices,
+            query_start_loc, has_initial_states, T, state_bs, state_ws, state_cs,
+            C, 16, 256, NULL_BLOCK_ID, num_warps=PLE_NUM_WARPS,
+        )
+    else:
+        _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
+            inputs,
+            conv_state,
+            weights_by_tap,
+            residual,
+            outer_residual,
+            state_indices,
+            query_start_loc,
+            has_initial_states,
+            token_indices if token_indices is not None else state_indices,
+            token_indices is not None,
+            num_reqs,
+            binary_search_iters,
+            state_idx_stride,
+            state_bs,
+            state_ws,
+            state_cs,
+            C=C,
+            BLOCK_C=BLOCK_C,
+            STATE_LEN=state_len,
+            DILATION=dilation,
+            KERNEL_SIZE=K,
+            FUSE_RESIDUAL=outer_residual is not None,
+            NULL_STATE_ID=NULL_BLOCK_ID,
+            num_warps=PLE_NUM_WARPS,
+        )
     _ple_conv_writeback_kernel[(num_reqs, triton.cdiv(C, BLOCK_C))](
         inputs,
         conv_state,
