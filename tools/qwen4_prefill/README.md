@@ -90,11 +90,12 @@ Start with the R6 producer environment. Enable the following flags only on P bef
 
 The strict group excludes the 4608 scheduler experiment and Union-16 INT8 attention. Run pure prefill with two concurrent requests, max_tokens=1 and an empty prefix cache for each pair. Do not infer whole-model speedup from individual kernel timings.
 
-### G7.1 producer
+### G7.2 producer
 
 Use the five switches in the table above and set the following variables before launching the producer.
 
 - `QWEN4_QSA_INDEX_QUANT_STORE=1` enables the index preparation kernel for eligible prefill rows.
 - `QWEN4_MOE_EXPERT_MAJOR=1` selects the external expert-major GMM2 object and metadata pair under `opp/expert_major/`. Both files are verified against the tested build. The private CANN sources and binaries are external dependencies.
+- `QWEN4_R6_MOE_STREAM_SHIFT=0` restores in-place stream scheduling. The default remains 1.
 
 Keep the decoder on the reference configuration. These changes do not require globally replacing any CANN file.
