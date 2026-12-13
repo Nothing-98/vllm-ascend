@@ -89,3 +89,12 @@ Start with the R6 producer environment. Enable the following flags only on P bef
 | QWEN4_R7_GDN_HEADFIRST_GB | A5 writes GDN gates in head-major order, retaining the BF16 rounding of beta. |
 
 The strict group excludes the 4608 scheduler experiment and Union-16 INT8 attention. Run pure prefill with two concurrent requests, max_tokens=1 and an empty prefix cache for each pair. Do not infer whole-model speedup from individual kernel timings.
+
+### G7.1 producer
+
+Use the five switches in the table above and set the following variables before launching the producer.
+
+- `QWEN4_QSA_INDEX_QUANT_STORE=1` enables the index preparation kernel for eligible prefill rows.
+- `QWEN4_MOE_EXPERT_MAJOR=1` selects the external expert-major GMM2 object and metadata pair under `opp/expert_major/`. Both files are verified against the tested build. The private CANN sources and binaries are external dependencies.
+
+Keep the decoder on the reference configuration. These changes do not require globally replacing any CANN file.

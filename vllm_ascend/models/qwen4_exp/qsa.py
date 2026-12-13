@@ -722,9 +722,29 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             positions = positions[..., :num_tokens]
             if prepared_input is not None:
                 prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
+        delayed_qk = None
         if projected_index_query is None or projected_index_key is None:
             projection_input = hidden_states if prepared_input is None else prepared_input
-            query, token_k = self.project_qk(projection_input, positions)
+            if (os.getenv("QWEN4_QSA_INDEX_QUANT_STORE") == "1" and not pcp_active
+                    and num_tokens >= 4032 and not cache_only and not self.skip_topk
+                    and self.index_n_heads == 4 and self.index_kv_heads == 1
+                    and self.index_head_dim == 128 and positions.shape == (3, num_tokens)
+                    and os.getenv("QWEN4_WP4_LINEAR_ROPE") == "1"
+                    and os.getenv("QWEN4_WP3_QLI","default") == "default"):
+                qk, _ = self.index_qk_proj(projection_input)
+                qview = qk[:, :512].view(-1,4,128)
+                if (qk.shape == (num_tokens,640) and qk.stride(1)==1 and qk.dtype == torch.bfloat16
+                        and self._fused_norm_rope_eligible(qview, positions)
+                        and tuple(self.rotary_emb.mrope_section)==(11,11,10)
+                        and self.q_layernorm.variance_epsilon == 1e-6
+                        and self.q_layernorm.weight.dtype == torch.bfloat16
+                        and self.q_layernorm.weight.is_contiguous()):
+                    delayed_qk = qk
+                    query, token_k = qview, qk[:,512:].unsqueeze(1)
+                else:
+                    query, token_k = self.prepare_projected_qk(qk,positions)
+            else:
+                query, token_k = self.project_qk(projection_input, positions)
         else:
             query, token_k = projected_index_query, projected_index_key
             if not pcp_active:
@@ -733,13 +753,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 # project_qk path's trimmed input contract without a device copy.
                 query = query[:num_tokens]
                 token_k = token_k[:num_tokens]
-        self._update_and_compress(
+        qli_inputs = self._update_and_compress(
             token_k,
             positions,
             raw_metadata,
             compressed_metadata,
             pcp_payload=indexer_pcp_payload,
+            delayed_qk=delayed_qk,
         )
+        if delayed_qk is not None and qli_inputs is None:
+            query = self._fused_norm_rope(query, self.q_layernorm, positions)
 
         if self.skip_topk or cache_only:
             if out is None:
@@ -750,6 +773,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 query[:num_tokens] if pcp_active else query,
                 compressed_metadata,
                 out,
+                qli_inputs=qli_inputs,
                 main_key=main_key,
                 main_value=main_value,
                 main_key_cache=main_key_cache,
@@ -795,7 +819,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_metadata: QSAIndexerMetadataProtocol,
         *,
         pcp_payload: torch.Tensor | None = None,
-    ) -> None:
+        delayed_qk=None,
+    ):
         pcp_context = getattr(raw_metadata, "pcp_context", None)
         source_row_map = None
         packed_rows = None
@@ -947,6 +972,22 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 else:
                     qsa_store_packed_key_position_rows_fused(*packed_store_args, source_row_map)
             else:
+                # Compression must finish reading the previous raw slots first.
+                if (delayed_qk is not None and int8_quantized and source_row_map is None
+                        and raw_key_cache.shape[1:] == (8,1,128) and raw_key_cache.dtype == torch.bfloat16
+                        and raw_key_cache.stride()[:2] == (1120,140) and raw_key_cache.stride(-1)==1
+                        and rope_position_cache.shape == (raw_key_cache.size(0),8,1,3)
+                        and rope_position_cache.dtype == torch.int64
+                        and rope_position_cache.stride()[:2] == (280,35) and rope_position_cache.stride(-1)==1
+                        and raw_metadata.slot_mapping.shape == (delayed_qk.size(0),)
+                        and raw_metadata.slot_mapping.is_contiguous()
+                        and position_rows.shape == (delayed_qk.size(0),1,3)):
+                    from vllm_ascend.ops.triton.qwen4_exp.qsa_index_norm_quant_store import prepare
+                    cache = self.rotary_emb._match_cos_sin_cache_dtype(delayed_qk)
+                    if cache.ndim==2 and cache.shape[1]==64 and cache.size(0)>0 and cache.is_contiguous():
+                        logger.info_once("QSA_INDEX_QUANT_STORE_ACTIVE")
+                        return prepare(delayed_qk,self.q_layernorm.weight,cache,positions,
+                                       raw_metadata.slot_mapping,raw_key_cache,rope_position_cache)
                 raw_store_args = (
                     raw_key_cache,
                     rope_position_cache,
@@ -977,6 +1018,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         metadata: QSAIndexerMetadataProtocol,
         out: torch.Tensor | None,
         *,
+        qli_inputs=None,
         main_key: torch.Tensor | None = None,
         main_value: torch.Tensor | None = None,
         main_key_cache: torch.Tensor | None = None,
@@ -987,6 +1029,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
         kwargs = {} if indexer_format is None else {"indexer_format": indexer_format}
+        if qli_inputs is not None:
+            kwargs["qli_inputs"] = qli_inputs
         main_store_args = (main_key, main_value, main_key_cache, main_value_cache, main_slot_mapping)
         if use_qsa_hotpath() and all(arg is not None for arg in main_store_args):
             kwargs.update(

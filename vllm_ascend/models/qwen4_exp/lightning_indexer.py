@@ -102,6 +102,7 @@ def _select_paged_tokens_int8_per_row(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    qli_inputs=None,
 ) -> torch.Tensor:
     """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when `NATIVE_INT8_SPARSE` is absent."""
     import cann_ops_transformer  # noqa: F401
@@ -113,7 +114,7 @@ def _select_paged_tokens_int8_per_row(
     positions = attn_metadata.logical_positions[:rows]
     token_to_req = attn_metadata.token_to_req[:rows]
     key, key_scales = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-    query_codes, query_scales, weights = prepare_qli_query(query)
+    query_codes, query_scales, weights = qli_inputs if qli_inputs is not None else prepare_qli_query(query)
     block_topk = token_topk // compress_ratio
     max_seqlen_k = request_table.shape[1] * key.shape[1]
     metadata_op, indexer_op = int8_qli_ops()
@@ -197,6 +198,7 @@ def _prepare_request_batched_lightning_v2(
     int8_quantized: bool,
     fp8_quantized: bool,
     decode_width: int,
+    qli_inputs=None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -212,7 +214,7 @@ def _prepare_request_batched_lightning_v2(
     if int8_quantized:
         assert isinstance(compressed_key_cache, torch.Tensor)
         key_view, key_scale = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-        query_codes, query_scale, weights = prepare_qli_query(query)
+        query_codes, query_scale, weights = qli_inputs if qli_inputs is not None else prepare_qli_query(query)
         prepared_inputs = (
             getattr(attn_metadata, "qsa_c8_qli_inputs", None) if rows == attn_metadata.num_actual_tokens else None
         )
@@ -290,6 +292,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    qli_inputs=None,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -336,7 +339,7 @@ def qsa_select_paged_tokens_lightning_v2(
     if int8_quantized and not decode_width:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out, qli_inputs
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -367,6 +370,7 @@ def qsa_select_paged_tokens_lightning_v2(
         int8_quantized=int8_quantized,
         fp8_quantized=fp8_quantized,
         decode_width=decode_width,
+        qli_inputs=qli_inputs,
     )
     block_topk = token_topk // compress_ratio
     ops = torch.ops.cann_ops_transformer

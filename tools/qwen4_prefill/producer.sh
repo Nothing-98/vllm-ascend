@@ -12,6 +12,16 @@ vendor="$a/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
 up=GroupedMatmulSwigluQuantV2_fa3d6d3de6e1f32e170e39d2ddd3a20e
 down=GroupedMatmul_a0be48d01b162435398ed52e1b6182d4
 export R6_UP_SRC="$b/opp/$up" R6_DOWN_SRC="$b/opp/$down"
+if [[ ${QWEN4_MOE_EXPERT_MAJOR:-0} == 1 ]]; then
+    export R6_DOWN_SRC="$b/opp/expert_major/$down"
+    (
+        cd "$b/opp/expert_major"
+        sha256sum -c - <<EOF
+8713922ffec684945046cb37e62ee1a8afd19ce7a1f19d1f4e627b407ce3af8d  $down.o
+f640a5e91f410e3ed8a13c9a1a4edc63429f5b04464d0ca049ee667a558dec48  $down.json
+EOF
+    )
+fi
 export R6_UP_MOUNT="$vendor/op_impl/ai_core/tbe/kernel/ascend910_93/grouped_matmul_swiglu_quant_v2/$up"
 export R6_DOWN_MOUNT="$builtin_root/grouped_matmul/$down"
 export QWEN4_R6_TILE_DESC_DIR="$b"
