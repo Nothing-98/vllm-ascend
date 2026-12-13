@@ -7,6 +7,9 @@ package provides the stock path. The A3 candidate uses private prepacked NZ
 weights, and both Ascend paths produce final injection weights.
 """
 
+import hashlib
+import os
+from pathlib import Path
 from functools import lru_cache, wraps
 
 import torch
@@ -119,6 +122,22 @@ def _textgr_decomposed_mix(
     return mixed, injection
 
 
+@lru_cache(maxsize=1)
+def _r4_private_nz():
+    if os.getenv("QWEN4_R4_TEXTGR") != "1":
+        return False
+    obj = Path("/usr/local/Ascend/cann/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910_93/"
+               "ops_transformer/text_gated_residual/TextGatedResidual_ff641c55446781e709503cdf235f26be.o")
+    if hashlib.sha256(obj.read_bytes()).hexdigest() != "1444f81c82251e163226e3bda4c90ec628f695ea9b2fde3e470837605d79bacd":
+        raise RuntimeError("Private TextGR kernel and NZ weights must be loaded together")
+    return True
+
+
+def _r4_pack(weight):
+    # Physical nZ over [N, K]. The CANN schema still receives a contiguous ND container.
+    return weight.reshape(weight.size(0), -1, 16).transpose(0, 1).contiguous().view_as(weight)
+
+
 class AscendTextGatedResidual(GatedResidual):
     """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
 
@@ -184,6 +203,17 @@ class AscendTextGatedResidual(GatedResidual):
             self._textgr_down = self.input_mix_weight_down.weight.detach().contiguous()
             self._textgr_gate = None
         self._textgr_up = self.input_mix_weight_up.weight.detach().contiguous()
+        self._r4_packed = None
+        if _r4_private_nz() and self.hyper_hidden_size == 8192 and self.config.hc_lowrank == 256 and self.hc_count == 4:
+            assert self._textgr_down.shape == (256, 8192) and self._textgr_up.shape == (8192, 256)
+            assert self._textgr_down.dtype == self._textgr_up.dtype == torch.bfloat16
+            gate = self._textgr_gate
+            if gate is not None:
+                assert gate.shape == (4,8192)
+                # Keep all 16 physical N lanes live through the backing allocation.
+                gate = _r4_pack(torch.cat((gate, gate.new_zeros((12, 8192)))))[0:4]
+            self._r4_packed = (_r4_pack(self._textgr_down), _r4_pack(self._textgr_up), gate)
+
 
     def _merged_textgr_down(self) -> torch.Tensor:
         if self.use_combine:
@@ -305,10 +335,14 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
+        w_up = self.input_mix_weight_up.weight.detach()
+        if self._r4_packed is not None and 4096 <= hidden_states.shape[0] <= 8192:
+            w_down, w_up, w_gate = self._r4_packed
+            logger.info_once("Qwen4 R4 TextGR nZ large path active")
         outputs = torch.ops.cann_ops_transformer.text_gated_residual(
             hidden_states.unsqueeze(0),
             w_down,
-            self.input_mix_weight_up.weight.detach(),
+            w_up,
             w_gate=w_gate,
             channels=self.hc_count,
             gamma=self._textgr_gamma,

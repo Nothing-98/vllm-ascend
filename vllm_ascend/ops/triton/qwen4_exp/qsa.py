@@ -166,6 +166,268 @@ def _store_qsa_rows_kernel(
         tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
+
+import ctypes as ct
+from functools import lru_cache
+
+@lru_cache(None)
+def _pool4_launch(path):
+    print("R4_C8_ACTIVE",path,flush=True)
+    fn = ct.CDLL(path).aclrtlaunch_qsa_pool4
+    fn.argtypes = [ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_uint32]
+    fn.restype = ct.c_uint32
+    return fn
+
+def _pool4(x):
+    n = x.shape[0]
+    y = x.new_empty((n // 4, 128))
+    fn = _pool4_launch(os.environ["QWEN4_R4_C8_POOL_LIB"])
+    rc = fn(min(40, n // 64), torch.npu.current_stream(x.device).npu_stream,
+            x.data_ptr(), y.data_ptr(), n, x.stride(0))
+    if rc:
+        raise RuntimeError(f"QSA pool4 launch failed: {rc}")
+    return y
+
+@triton.jit
+def _r4_compress_c8(
+    raw_keys_ptr,
+    raw_positions_ptr,
+    compressor_state_cache_ptr,
+    rope_cache_ptr,
+    compressor_state_table_ptr,
+    token_to_req_ptr,
+    query_start_loc_ptr,
+    logical_positions_ptr,
+    compressed_slots_ptr,
+    source_row_map_ptr,
+    pooled_ptr,
+    first_positions_ptr,
+    stride_raw_row,
+    stride_raw_dim,
+    stride_raw_positions_row,
+    stride_raw_positions_dim,
+    stride_compressor_state_block,
+    stride_compressor_state_token,
+    stride_compressor_state_dim,
+    stride_rope_block,
+    stride_rope_token,
+    stride_rope_dim,
+    stride_compressor_state_table_req,
+    stride_pooled_row,
+    stride_pooled_dim,
+    stride_positions_row,
+    stride_positions_dim,
+    num_rows,
+    num_source_rows,
+    num_compressor_state_blocks,
+    num_requests,
+    COMPRESSOR_STATE_SIZE: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    LOAD_ROPE_POSITIONS: tl.constexpr,
+    USE_SOURCE_ROW_MAP: tl.constexpr,
+    norm_weight_ptr=None,
+    rotary_cache_ptr=None,
+    compressed_cache_ptr=None,
+    compressed_scales_ptr=None,
+    ROTARY_CACHE_ROWS: tl.constexpr = 0,
+    ROTARY_CACHE_STRIDE: tl.constexpr = 0,
+    COMPRESSED_STRIDE_BLOCK: tl.constexpr = 0,
+    COMPRESSED_STRIDE_TOKEN: tl.constexpr = 0,
+    COMPRESSED_STRIDE_DIM: tl.constexpr = 0,
+    COMPRESSED_SCALE_STRIDE_BLOCK: tl.constexpr = 0,
+    COMPRESSED_SCALE_STRIDE_TOKEN: tl.constexpr = 0,
+    COMPRESSED_PAGE_SIZE: tl.constexpr = 1,
+    COMPRESSED_NUM_SLOTS: tl.constexpr = 0,
+    NORM_EPS: tl.constexpr = 1e-6,
+    FUSE_NORM_STORE: tl.constexpr = False,
+    FUSE_C8_STORE: tl.constexpr = False,
+    C8_QMAX: tl.constexpr = 127.0,
+    C8_SMIN: tl.constexpr = 1e-12,
+    ROTARY_DIM: tl.constexpr = _FUSED_ROPE_DIM,
+    MROPE_SECTION_H: tl.constexpr = _FUSED_MROPE_SECTIONS[1],
+    MROPE_SECTION_W: tl.constexpr = _FUSED_MROPE_SECTIONS[2],
+) -> None:
+    # Fused C8 stores ignore negative slots. Check all four candidates so
+    # a shifted request or a partially filled page cannot lose a valid write.
+    base = tl.program_id(0)*4
+    for lane in range(4):
+        row = base + lane
+        compressed_slot = tl.load(compressed_slots_ptr + row)
+        if (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS):
+            dims = tl.arange(0, BLOCK_D)
+            request = tl.load(token_to_req_ptr + row)
+            end_position = tl.load(logical_positions_ptr + row)
+            valid_request = (request >= 0) & (request < num_requests)
+            safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+            query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0)
+            query_row_end = tl.load(query_start_loc_ptr + safe_request + 1, mask=valid_request, other=0)
+            chunk_start_position = end_position - (row - query_row_start)
+            compressor_state_block = tl.load(
+                compressor_state_table_ptr + safe_request * stride_compressor_state_table_req,
+                mask=valid_request,
+                other=-1,
+            )
+            valid_compressor_state_block = (compressor_state_block >= 0) & (
+                compressor_state_block < num_compressor_state_blocks
+            )
+            valid_row = (
+                (row < num_rows)
+                & valid_request
+                & (row >= query_row_start)
+                & (row < query_row_end)
+                & (end_position >= COMPRESS_RATIO - 1)
+                & (compressed_slot >= 0)
+            )
+            use_prepool = (lane == 3) & (base >= query_row_start) & valid_row
+            if use_prepool:
+                accumulator = tl.load(pooled_ptr + tl.program_id(0)*128 + dims).to(tl.float32)*4.0
+            else:
+                accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+                for group_offset in tl.range(0, COMPRESS_RATIO):
+                    position = end_position - (COMPRESS_RATIO - 1 - group_offset)
+                    use_raw = position >= chunk_start_position
+                    raw_row = query_row_start + position - chunk_start_position
+                    raw_row_valid = (raw_row >= query_row_start) & (raw_row < query_row_end) & (raw_row < num_rows)
+                    source_row = raw_row
+                    if USE_SOURCE_ROW_MAP:
+                        safe_map_row = tl.minimum(
+                            tl.maximum(raw_row, 0),
+                            num_rows - 1,
+                        ).to(tl.int64)
+                        source_row = tl.load(
+                            source_row_map_ptr + safe_map_row,
+                            mask=valid_row & use_raw & raw_row_valid,
+                            other=0,
+                        )
+                    source_valid = (source_row >= 0) & (source_row < num_source_rows)
+                    safe_source_row = tl.minimum(
+                        tl.maximum(source_row, 0),
+                        num_source_rows - 1,
+                    ).to(tl.int64)
+                    raw_values = tl.load(
+                        raw_keys_ptr + safe_source_row * stride_raw_row + dims * stride_raw_dim,
+                        mask=valid_row & use_raw & raw_row_valid & source_valid & (dims < HEAD_DIM),
+                        other=0.0,
+                    ).to(tl.float32)
+                    compressor_state_values = tl.load(
+                        compressor_state_cache_ptr
+                        + tl.maximum(compressor_state_block, 0).to(tl.int64) * stride_compressor_state_block
+                        + (position % COMPRESSOR_STATE_SIZE) * stride_compressor_state_token
+                        + dims * stride_compressor_state_dim,
+                        mask=valid_row & ~use_raw & valid_compressor_state_block & (dims < HEAD_DIM),
+                        other=0.0,
+                    ).to(tl.float32)
+                    accumulator += tl.where(use_raw, raw_values, compressor_state_values)
+
+            position_dims = tl.arange(0, 4)
+            first_position = end_position - COMPRESS_RATIO + 1
+            if LOAD_ROPE_POSITIONS:
+                first_from_raw = first_position >= chunk_start_position
+                raw_first_row = query_row_start + first_position - chunk_start_position
+                raw_first_row_valid = (
+                    (raw_first_row >= query_row_start) & (raw_first_row < query_row_end) & (raw_first_row < num_rows)
+                )
+                first_source_row = raw_first_row
+                if USE_SOURCE_ROW_MAP:
+                    safe_first_map_row = tl.minimum(
+                        tl.maximum(raw_first_row, 0),
+                        num_rows - 1,
+                    ).to(tl.int64)
+                    first_source_row = tl.load(
+                        source_row_map_ptr + safe_first_map_row,
+                        mask=valid_row & first_from_raw & raw_first_row_valid,
+                        other=0,
+                    )
+                first_source_valid = (first_source_row >= 0) & (first_source_row < num_source_rows)
+                safe_first_source_row = tl.minimum(
+                    tl.maximum(first_source_row, 0),
+                    num_source_rows - 1,
+                ).to(tl.int64)
+                raw_position_values = tl.load(
+                    raw_positions_ptr
+                    + safe_first_source_row * stride_raw_positions_row
+                    + position_dims * stride_raw_positions_dim,
+                    mask=valid_row & first_from_raw & raw_first_row_valid & first_source_valid & (position_dims < 3),
+                    other=0,
+                )
+                compressor_state_position_values = tl.load(
+                    rope_cache_ptr
+                    + tl.maximum(compressor_state_block, 0).to(tl.int64) * stride_rope_block
+                    + (first_position % COMPRESSOR_STATE_SIZE) * stride_rope_token
+                    + position_dims * stride_rope_dim,
+                    mask=valid_row & ~first_from_raw & valid_compressor_state_block & (position_dims < 3),
+                    other=0,
+                )
+                position_values = tl.where(
+                    first_from_raw,
+                    raw_position_values,
+                    compressor_state_position_values,
+                )
+            else:
+                position_values = tl.where(valid_row, first_position, 0)
+            position_values = tl.where(valid_row, position_values, 0)
+            if FUSE_NORM_STORE:
+                # Keep the original materialization boundaries: pooling, normalization,
+                # both rotary products and the final add/sub all round to BF16.
+                pooled = (accumulator / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+                weight = tl.load(norm_weight_ptr + dims, mask=dims < HEAD_DIM, other=0).to(tl.float32) + 1.0
+                variance = tl.sum(pooled * pooled, axis=0) / HEAD_DIM
+                normalized = (pooled * tl.rsqrt(variance + NORM_EPS) * weight).to(tl.bfloat16)
+                HALF_ROPE: tl.constexpr = ROTARY_DIM // 2
+                offsets = dims % HALF_ROPE
+                # MRoPE assigns rotary pairs to interleaved t/h/w axes (0/1/2).
+                # Multiplying section counts by 3 converts them to interleaved cutoffs.
+                axis = tl.where(
+                    (offsets % 3 == 1) & (offsets < 3 * MROPE_SECTION_H),
+                    1,
+                    tl.where((offsets % 3 == 2) & (offsets < 3 * MROPE_SECTION_W), 2, 0),
+                )
+                if LOAD_ROPE_POSITIONS:
+                    # The three position axes occupy a power-of-two vector of 4 lanes;
+                    # axis is always 0/1/2, so the padded fourth lane is never selected.
+                    rotary_position = tl.gather(position_values, axis, axis=0)
+                else:
+                    rotary_position = position_values
+                rotary_position = tl.minimum(tl.maximum(rotary_position, 0), ROTARY_CACHE_ROWS - 1)
+                cache_row = rotary_cache_ptr + rotary_position.to(tl.int64) * ROTARY_CACHE_STRIDE
+                cos = tl.load(cache_row + offsets, mask=dims < ROTARY_DIM, other=1).to(tl.float32)
+                sin = tl.load(cache_row + offsets + HALF_ROPE, mask=dims < ROTARY_DIM, other=0).to(tl.float32)
+                partner_dims = tl.where(dims < HALF_ROPE, dims + HALF_ROPE, tl.where(dims < ROTARY_DIM, dims - HALF_ROPE, dims))
+                partner = tl.gather(normalized, partner_dims, axis=0)
+                product_cos = (normalized * cos).to(tl.bfloat16)
+                product_sin = (partner * sin).to(tl.bfloat16)
+                rotated = (product_cos + tl.where(dims < HALF_ROPE, -product_sin, product_sin)).to(tl.bfloat16)
+                values = tl.where(dims < ROTARY_DIM, rotated, normalized)
+                # Match the old store mask, including zero results for invalid owners.
+                valid_slot = (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS)
+                # Keep masked addresses in bounds, as in _store_qsa_rows_kernel.
+                slot = tl.minimum(tl.maximum(compressed_slot, 0), COMPRESSED_NUM_SLOTS - 1).to(tl.int64)
+                page = slot // COMPRESSED_PAGE_SIZE
+                token = slot % COMPRESSED_PAGE_SIZE
+                destination = (
+                    compressed_cache_ptr
+                    + page * COMPRESSED_STRIDE_BLOCK
+                    + token * COMPRESSED_STRIDE_TOKEN
+                    + dims * COMPRESSED_STRIDE_DIM
+                )
+                if FUSE_C8_STORE:
+                    values_f32 = values.to(tl.float32)
+                    scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values_f32), 0), C8_QMAX), C8_SMIN)
+                    quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values_f32, scale))
+                    quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
+                    tl.store(destination, quantized, mask=valid_slot & (dims < HEAD_DIM))
+                    tl.store(
+                        compressed_scales_ptr + page * COMPRESSED_SCALE_STRIDE_BLOCK + token * COMPRESSED_SCALE_STRIDE_TOKEN,
+                        scale.to(tl.float16),
+                        mask=valid_slot,
+                    )
+                else:
+                    tl.store(destination, values, mask=valid_slot & (dims < HEAD_DIM))
+
+
 @triton.jit
 def _compress_qsa_groups_kernel(
     raw_keys_ptr,
@@ -814,7 +1076,15 @@ def qsa_compress_groups_with_ratio(
         compressed_codes, compressed_scales = compressed_cache, None
     # Reuse the pooling path's fixed 4-warp launch for the fused row program;
     # this change does not introduce or claim a new hardware-tuned setting.
-    _compress_qsa_groups_kernel[(rows,)](
+    kernel, grid = _compress_qsa_groups_kernel, rows
+    if (fuse_c8_store and os.environ.get("QWEN4_R4_C8_POOL_LIB") and rows >= 128 and rows <= 131072
+            and rows % 64 == 0 and compress_ratio == 4 and source_row_map is None
+            and raw_keys.dtype == torch.bfloat16 and raw_keys.shape == (rows, 1, 128)
+            and raw_keys.stride(2) == 1 and 128 <= raw_keys.stride(0) <= 4096
+            and raw_keys.stride(0) % 16 == 0):
+        pooled = _pool4(raw_keys).unsqueeze(1)
+        kernel, grid = _r4_compress_c8, rows // 4
+    kernel[(grid,)](
         raw_keys,
         raw_positions,
         compressor_state_cache,

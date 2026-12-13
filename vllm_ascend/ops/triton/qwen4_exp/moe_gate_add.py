@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared-expert output gate and routed-output addition."""
 
+import os
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -10,6 +11,12 @@ def shared_expert_gate_add(shared: torch.Tensor, gate: torch.Tensor, routed: tor
     """Fuse a token-local shared gate with an already-reduced routed output."""
     if routed.shape != shared.shape:
         raise ValueError("Expected matching shared/routed matrices")
+    if os.getenv("QWEN4_WP7_GATE_HC") == "1" and not torch.compiler.is_compiling():
+        from .wp67 import try_gate_hc
+
+        result = try_gate_hc(shared, gate, routed)
+        if result is not None:
+            return result
     return _shared_expert_gate_add_impl(shared, gate, routed, 0)
 
 

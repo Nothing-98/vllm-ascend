@@ -1063,26 +1063,59 @@ class BaseDeviceAdaptor:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
-        output, final_state, *_ = fused_fwd(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state=initial_state_kern,
-            output_final_state=True,
-            chunk_size=64,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            scale=scale,
-            layout=layout,
-            use_exp2=False,
-            use_qk_l2norm_in_kernel=True,
-            use_beta_sigmoid_in_kernel=False,
-            allow_neg_eigval=False,
-            disable_recompute=False,
-            state_v_first=True,
+        # Ascend A3 FLA converts all 64-token history matrices from VK to KV
+        # when state_v_first=True. Keep that history in KV and convert only
+        # the external SSM boundaries. No changes to the public cache format.
+        r4_eligible = (
+            layout == "BNSD"
+            and q.dtype == k.dtype == v.dtype == initial_state_kern.dtype == torch.bfloat16
+            and q.shape == k.shape == (1, 16, v.size(2), 128)
+            and v.shape == (1, 32, v.size(2), 128)
+            and initial_state_kern.ndim == 4 and initial_state_kern.shape[1:] == (32, 128, 128)
+            and 0 < initial_state_kern.size(0) <= 2
+            and 512 <= v.size(2) <= 8192
         )
+        mix_lib = os.getenv("QWEN4_R4_GDN_MIX")
+        if (mix_lib and r4_eligible and isinstance(cu_seqlens, tuple) and isinstance(chunk_indices, tuple)
+                and len(cu_seqlens) == initial_state_kern.size(0) + 1
+                and cu_seqlens[0] == 0 and cu_seqlens[-1] == v.size(2)
+                and all(y > x for x, y in zip(cu_seqlens, cu_seqlens[1:]))
+                and g.shape == beta.shape == (1, v.size(2), 32)
+                and not torch.npu.is_current_stream_capturing()):
+            from vllm_ascend.device.r4_gdn import split
+
+            output, final_state = split(
+                q, k, v, g, beta, initial_state_kern, cu_seqlens, chunk_indices, scale, mix_lib
+            )
+        else:
+            boundary_kv = r4_eligible and os.getenv("QWEN4_R4_GDN_KV") == "1"
+            if boundary_kv:
+                if not getattr(torch, "_r5_flip_seen", False):
+                    print("R5_FLIP_ACTIVE",flush=True)
+                    torch._r5_flip_seen=True
+                initial_state_kern = initial_state_kern.transpose(-1, -2).contiguous()
+            output, final_state, *_ = fused_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=initial_state_kern,
+                output_final_state=True,
+                chunk_size=64,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                scale=scale,
+                layout=layout,
+                use_exp2=False,
+                use_qk_l2norm_in_kernel=True,
+                use_beta_sigmoid_in_kernel=False,
+                allow_neg_eigval=False,
+                disable_recompute=False,
+                state_v_first=not boundary_kv,
+            )
+            if boundary_kv:
+                final_state = final_state.transpose(-1, -2).contiguous()
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state

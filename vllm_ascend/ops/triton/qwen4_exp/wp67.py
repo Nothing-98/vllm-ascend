@@ -50,3 +50,52 @@ def prefetch_embedding(lookup, ids, qsl, ctx):
             tensor.record_stream(stream)
         result = lookup(ids, qsl, ctx)
     return _PendingEmbedding(result, stream)
+
+from contextvars import ContextVar
+# Eager TP1 only. Never cache a residual on the module across invocations.
+_pending = ContextVar("wp7_gate_hc", default=None)
+
+
+class GateHCContext:
+    def __init__(self, hidden, injection):
+        self.main = torch.npu.current_stream()
+        self.h = hidden
+        self.a = injection
+        self.out = None
+
+    def __enter__(self):
+        self.token = _pending.set(self)
+        return self
+
+    def __exit__(self, *args):
+        _pending.reset(self.token)
+
+    def consume(self, returned):
+        if self.out is None:
+            return None
+        # Only a reshape/view is legal after the TP1 gate. Refuse any
+        # reduction or copy before using an already materialized HC result.
+        if returned.data_ptr() != self.out[0].data_ptr():
+            raise RuntimeError("Unexpected transformed MoE output in WP7 TP1 path")
+        if torch.npu.current_stream() != self.main:
+            raise RuntimeError("GateHC must consume on the original stream")
+        for tensor in self.out:
+            tensor.record_stream(self.main)
+        if not getattr(GateHCContext, "seen", False):
+            print("R5_HC_ACTIVE",flush=True)
+            GateHCContext.seen=True
+        return gate_hc(*self.out, self.h, self.a)
+
+
+def try_gate_hc(shared, gate, routed):
+    ctx = _pending.get()
+    if ctx is None or ctx.out is not None:
+        return None
+    t = shared.shape[0]
+    if (shared.shape != (t, 2048) or routed.shape != shared.shape or gate.shape != (t, 1)
+            or ctx.h.shape != (t, 8192) or ctx.a is None or ctx.a.shape != (t, 4)
+            or not all(x.is_contiguous() and x.dtype == torch.bfloat16 and x.device == shared.device
+                       for x in (shared, gate, routed, ctx.h, ctx.a))):
+        return None
+    ctx.out = (shared, gate, routed)
+    return shared

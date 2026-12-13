@@ -23,6 +23,8 @@
 from abc import ABC, abstractmethod
 from typing import Generic
 
+import os
+
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
@@ -452,18 +454,40 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
-        sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
-            hidden_states,
-            topk_ids,
-            scale=dynamic_scale,
-            active_num=num_tokens * self.top_k,
-            expert_num=global_num_experts,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[first_expert_idx, last_expert_idx],
-            quant_mode=quant_mode,
-            act_quant_type=act_quant_type,
-        )
+        if (
+            os.environ.get("QWEN4_R4_ROUTE") == "1"
+            and quant_mode == 1 and quant_type == QuantType.W4A8
+            and expert_map is None and global_num_experts == 256
+            and global_redundant_expert_num == 0 and self.top_k == 8
+            and 4096 <= num_tokens <= 8192
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape == (num_tokens, 2048) and hidden_states.is_contiguous()
+            and topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+            and topk_ids.shape == (num_tokens, 8) and topk_ids.device == hidden_states.device
+            and not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()
+        ):
+            from dispatch4 import dispatch
+            if not getattr(self, "_r4_logged", False):
+                print("R4_ROUTE_ACTIVE",num_tokens,flush=True)
+                self._r4_logged=True
+
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = dispatch(
+                hidden_states, topk_ids
+            )
+        else:
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+                hidden_states,
+                topk_ids,
+                scale=dynamic_scale,
+                active_num=num_tokens * self.top_k,
+                expert_num=global_num_experts,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[first_expert_idx, last_expert_idx],
+                quant_mode=quant_mode,
+                act_quant_type=act_quant_type,
+            )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 
