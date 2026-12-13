@@ -23,6 +23,7 @@ from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
+import os
 import torch
 import torch_npu
 from torch import nn
@@ -1947,8 +1948,26 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mapper = WeightsMapper(orig_to_new_stacked={"indexer.index_qk_proj.": ("qkv_proj.", 3)})
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
+    def _can_share_c8_input(self, hidden_states: torch.Tensor) -> bool:
+        # Set on the target layer before graph capture. No cross-call packet cache.
+        return (
+            os.getenv("QWEN4_C8_SHARE") == "1"
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and getattr(self.indexer, "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC
+            and not self.fuse_indexer_projection
+            and not self.use_fused_qsa_prepare
+            and not getattr(self, "is_mtp_qsa", False)
+            and not self.layer_name.startswith("mtp.")
+            and can_share_qsa_quant_input(hidden_states)
+            and hidden_states.shape[0] >= 512
+            and can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+            and self.qkv_proj.quant_method.quant_method.act_quant_type == torch.int8
+            and self.indexer.index_qk_proj.quant_method.quant_method.act_quant_type == torch.int8
+        )
+
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
+        c8_shared = self._can_share_c8_input(hidden_states)
+        if not c8_shared and (
             layer_kv_format(self) is not QSAKVCacheFormat.BF16
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
@@ -1965,7 +1984,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         else:
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
-        if use_qsa_hotpath():
+        if not c8_shared and use_qsa_hotpath():
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
@@ -2492,7 +2511,9 @@ def _qsa_shared_dynamic_quant_with_output(
             index_projection=index_projection,
         )
         return
-    if layer.use_fused_qsa_prepare:
+    # For C8 pass the two unmerged projections through the existing gate_out
+    # path. This does not enable BF16 fused cache stores.
+    if layer.use_fused_qsa_prepare or layer_kv_format(layer) is QSAKVCacheFormat.INT8_C8:
         run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
     else:
         q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
