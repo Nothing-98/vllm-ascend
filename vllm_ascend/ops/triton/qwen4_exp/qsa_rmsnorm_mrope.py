@@ -1,3 +1,5 @@
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -51,6 +53,7 @@ def _qsa_rmsnorm_mrope_kernel(
     position_stride_token,
     cache_rows,
     GATHER_CACHE: tl.constexpr,
+    LINEAR_ROPE: tl.constexpr,
 ):
     token_id = tl.program_id(0)
     head_id = tl.program_id(1) * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)[:, None]
@@ -66,7 +69,26 @@ def _qsa_rmsnorm_mrope_kernel(
 
     HALF_ROPE_DIM: tl.constexpr = ROPE_DIM // 2
     rotary_offsets = tl.arange(0, HALF_ROPE_DIM)
-    if GATHER_CACHE:
+    if GATHER_CACHE and HAS_MROPE and LINEAR_ROPE:
+        # Resolve three scalar row pointers, then select lanes in registers.
+        pos = positions_ptr + token_id * position_stride_token
+        h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < MROPE_SECTION_H * 3)
+        w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < MROPE_SECTION_W * 3)
+        pos_t = tl.minimum(tl.maximum(tl.load(pos + 0 * position_stride_axis), 0), cache_rows - 1)
+        row_t = cos_sin_ptr + pos_t.to(tl.int64) * cos_sin_stride_token
+        cos_t = tl.load(row_t + rotary_offsets).to(tl.float32)
+        sin_t = tl.load(row_t + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+        pos_h = tl.minimum(tl.maximum(tl.load(pos + 1 * position_stride_axis), 0), cache_rows - 1)
+        row_h = cos_sin_ptr + pos_h.to(tl.int64) * cos_sin_stride_token
+        cos_h = tl.load(row_h + rotary_offsets).to(tl.float32)
+        sin_h = tl.load(row_h + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+        pos_w = tl.minimum(tl.maximum(tl.load(pos + 2 * position_stride_axis), 0), cache_rows - 1)
+        row_w = cos_sin_ptr + pos_w.to(tl.int64) * cos_sin_stride_token
+        cos_w = tl.load(row_w + rotary_offsets).to(tl.float32)
+        sin_w = tl.load(row_w + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+        cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
+        sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
+    elif GATHER_CACHE:
         if HAS_MROPE:
             # Pair indices cycle through t/h/w (0/1/2); each section count
             # becomes an interleaved index cutoff after multiplying by 3.
@@ -182,6 +204,7 @@ def triton_qsa_rmsnorm_mrope(
         position_stride_token=positions.stride(-1) if positions is not None else 0,
         cache_rows=cos_sin.shape[0],
         GATHER_CACHE=positions is not None,
+        LINEAR_ROPE=os.getenv("QWEN4_WP4_LINEAR_ROPE") == "1",
         num_warps=1,
         num_stages=1,
     )

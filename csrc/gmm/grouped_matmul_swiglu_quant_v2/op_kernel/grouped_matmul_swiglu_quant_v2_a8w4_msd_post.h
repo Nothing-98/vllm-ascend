@@ -280,16 +280,16 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     int64_t totalTmp = 0;
     if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
         for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertStartIndex; i++) {
-            totalTmp += groupListGM.GetValue(i);
+            totalTmp += static_cast<int32_t>(groupListGM.GetValue(i));
         }
     }
     for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex;
          groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; groupIdx++) {
         int64_t currM = 0;
         if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            currM = groupListGM.GetValue(groupIdx);
+            currM = static_cast<int32_t>(groupListGM.GetValue(groupIdx));
         } else {
-            totalTmp += groupListGM.GetValue(groupIdx);
+            totalTmp += static_cast<int32_t>(groupListGM.GetValue(groupIdx));
             currM = totalTmp;
         }
         int64_t tempM = currM - prevM;
@@ -348,16 +348,16 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopId
         int64_t loop = gmmSwigluQuantV2->groupListLen - vecConfig.curGroupIdx;
         while (loop--) {
             if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-                int64_t curTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t curTemp = static_cast<int32_t>(groupListGM.GetValue(vecConfig.curGroupIdx));
                 vecConfig.curGroupIdx++;
-                int64_t nextTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t nextTemp = static_cast<int32_t>(groupListGM.GetValue(vecConfig.curGroupIdx));
                 if (nextTemp != curTemp) {
                     vecConfig.nextUpdateInterVal = nextTemp - curTemp;
                     break;
                 }
             } else {
                 vecConfig.curGroupIdx++;
-                int64_t nextUpdateInterValTmp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t nextUpdateInterValTmp = static_cast<int32_t>(groupListGM.GetValue(vecConfig.curGroupIdx));
                 if (nextUpdateInterValTmp != 0) {
                     vecConfig.nextUpdateInterVal = nextUpdateInterValTmp;
                     break;

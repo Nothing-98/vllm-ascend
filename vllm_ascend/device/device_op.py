@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import inspect
 import os
 from functools import lru_cache
 from importlib import import_module
@@ -53,6 +54,18 @@ if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
     triton_q_rms = None  # type: ignore
+
+
+@lru_cache(maxsize=8)
+def _fla_gdn_supports_optional_beta_output(fused_fwd) -> bool:
+    """Cache the installed FLA callable's optional inference-output contract."""
+    try:
+        parameters = inspect.signature(fused_fwd).parameters
+    except (TypeError, ValueError):
+        return False
+    return "output_beta_eff" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 class BaseDeviceAdaptor:
@@ -1050,26 +1063,59 @@ class BaseDeviceAdaptor:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
-        output, final_state, *_ = fused_fwd(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state=initial_state_kern,
-            output_final_state=True,
-            chunk_size=64,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            scale=scale,
-            layout=layout,
-            use_exp2=False,
-            use_qk_l2norm_in_kernel=True,
-            use_beta_sigmoid_in_kernel=False,
-            allow_neg_eigval=False,
-            disable_recompute=False,
-            state_v_first=True,
+        # Ascend A3 FLA converts all 64-token history matrices from VK to KV
+        # when state_v_first=True. Keep that history in KV and convert only
+        # the external SSM boundaries. No changes to the public cache format.
+        r4_eligible = (
+            layout == "BNSD"
+            and q.dtype == k.dtype == v.dtype == initial_state_kern.dtype == torch.bfloat16
+            and q.shape == k.shape == (1, 16, v.size(2), 128)
+            and v.shape == (1, 32, v.size(2), 128)
+            and initial_state_kern.ndim == 4 and initial_state_kern.shape[1:] == (32, 128, 128)
+            and 0 < initial_state_kern.size(0) <= 2
+            and 512 <= v.size(2) <= 8192
         )
+        mix_lib = os.getenv("QWEN4_R4_GDN_MIX")
+        if (mix_lib and r4_eligible and isinstance(cu_seqlens, tuple) and isinstance(chunk_indices, tuple)
+                and len(cu_seqlens) == initial_state_kern.size(0) + 1
+                and cu_seqlens[0] == 0 and cu_seqlens[-1] == v.size(2)
+                and all(y > x for x, y in zip(cu_seqlens, cu_seqlens[1:]))
+                and g.shape == beta.shape == (1, v.size(2), 32)
+                and not torch.npu.is_current_stream_capturing()):
+            from vllm_ascend.device.r4_gdn import split
+
+            output, final_state = split(
+                q, k, v, g, beta, initial_state_kern, cu_seqlens, chunk_indices, scale, mix_lib
+            )
+        else:
+            boundary_kv = r4_eligible and os.getenv("QWEN4_R4_GDN_KV") == "1"
+            if boundary_kv:
+                if not getattr(torch, "_r5_flip_seen", False):
+                    print("R5_FLIP_ACTIVE",flush=True)
+                    torch._r5_flip_seen=True
+                initial_state_kern = initial_state_kern.transpose(-1, -2).contiguous()
+            output, final_state, *_ = fused_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=initial_state_kern,
+                output_final_state=True,
+                chunk_size=64,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                scale=scale,
+                layout=layout,
+                use_exp2=False,
+                use_qk_l2norm_in_kernel=True,
+                use_beta_sigmoid_in_kernel=False,
+                allow_neg_eigval=False,
+                disable_recompute=False,
+                state_v_first=not boundary_kv,
+            )
+            if boundary_kv:
+                final_state = final_state.transpose(-1, -2).contiguous()
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
@@ -1077,8 +1123,20 @@ class BaseDeviceAdaptor:
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
@@ -2117,6 +2175,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         # Preserve the existing chunk64 contract, including preprocessed beta.
         use_exp2 = not use_chunk32
         disable_recompute = not use_chunk32
+        # Released FLA builds without this optional keyword retain their
+        # original ABI. The inference-layout extension can omit unused beta.
+        output_options = {"output_beta_eff": False} if _fla_gdn_supports_optional_beta_output(fused_fwd) else {}
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -2136,6 +2197,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             allow_neg_eigval=False,
             disable_recompute=disable_recompute,
             state_v_first=True,
+            **output_options,
         )
         if keep_meta is not None:
             full_final_state = initial_state.clone()
@@ -2144,8 +2206,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(

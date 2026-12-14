@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Step-local page layout for BF16 Union prefill over a single C8 cache."""
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -64,6 +65,15 @@ def _single_request_pages(num_pages, slots, table, lengths, seq_len_bound, query
     # straddling the history boundary, which still needs restoration.
     count = min(_page_count(seq_len_bound), table.shape[1])
     history_count = min(_page_count(seq_len_bound - query_len), count)
+    if (os.getenv("QWEN4_COMPACT_HISTORY_PAGES") == "1" and table.device.type == "npu"
+            and table.stride(1) == 1 and slots.is_contiguous() and slots.numel() > 0
+            and 0 <= history_count <= count and count > 0 and num_pages > 0
+            and table.dtype in (torch.int32, torch.int64) and slots.device == lengths.device == table.device):
+        from vllm_ascend.ops.triton.qwen4_exp.qsa_compact_pages import compact_layout
+        result = compact_layout(num_pages, slots, table, lengths, count, history_count, query_len, GBSA_PAGE_SIZE)
+        if os.getenv("QWEN4_R7_QSA_GLUE_FUSED") == "1" and history_count > 0:
+            result[3]._qsa_history_prefix = True
+        return result
     compact = torch.arange(count, dtype=torch.int32, device=table.device)
     physical = table[0, :count].long()
     valid = (compact * GBSA_PAGE_SIZE < lengths[:1]) & (physical >= 0) & (physical < num_pages)
@@ -75,6 +85,9 @@ def _single_request_pages(num_pages, slots, table, lengths, seq_len_bound, query
     destinations = compact_current_destinations(num_pages, slots, page_map)
     history = valid[:history_count] & (compact[:history_count] * GBSA_PAGE_SIZE < lengths[:1] - query_len)
     restore = torch.where(history, compact[:history_count], -1)
+    if os.getenv("QWEN4_R7_QSA_GLUE_FUSED") == "1" and history_count > 0:
+        # Only this layout guarantees identity-or-hole restore indices.
+        restore._qsa_history_prefix = True
     return pages, destinations, page_map, restore
 
 

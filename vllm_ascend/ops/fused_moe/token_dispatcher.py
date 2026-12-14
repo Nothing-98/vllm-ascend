@@ -23,6 +23,8 @@
 from abc import ABC, abstractmethod
 from typing import Generic
 
+import os
+
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
@@ -30,7 +32,11 @@ from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
+from vllm_ascend.ascend_forward_context import (
+    get_mc2_rank_tokens_capacity,
+    get_mc2_tokens_capacity,
+    get_standard_mc2_capacity,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -132,7 +138,13 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         tp_size = vllm_config.parallel_config.tensor_parallel_size
         mc2_tokens_capacity = get_mc2_tokens_capacity() if fused_mc2 else get_standard_mc2_capacity(tp_size)
-        num_tokens_per_tp_rank = mc2_tokens_capacity // tp_size
+        # Ordinary MC2 keeps its own per-rank operator limit even after the
+        # larger fused/MegaMoe capacity has been frozen for the target/draft.
+        num_tokens_per_tp_rank = (
+            get_mc2_rank_tokens_capacity(vllm_config, mc2_tokens_capacity)
+            if fused_mc2
+            else mc2_tokens_capacity // tp_size
+        )
         # Surface the per-rank capacity for CANN MegaMoe's get_symm_buffer
         # sizing (used by FusedMC2CommImpl._get_cann_symm_buffer). Without
         # this, MegaMoe falls back to hidden_states.shape[0] which jitters
@@ -442,18 +454,43 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
-        sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
-            hidden_states,
-            topk_ids,
-            scale=dynamic_scale,
-            active_num=num_tokens * self.top_k,
-            expert_num=global_num_experts,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[first_expert_idx, last_expert_idx],
-            quant_mode=quant_mode,
-            act_quant_type=act_quant_type,
-        )
+        if (
+            os.environ.get("QWEN4_R4_ROUTE") == "1"
+            and quant_mode == 1 and quant_type == QuantType.W4A8
+            and expert_map is None and global_num_experts == 256
+            and global_redundant_expert_num == 0 and self.top_k == 8
+            and 4032 <= num_tokens <= 8192
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape == (num_tokens, 2048) and hidden_states.is_contiguous()
+            and topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+            and topk_ids.shape == (num_tokens, 8) and topk_ids.device == hidden_states.device
+            and not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()
+        ):
+            if (os.getenv("QWEN4_R6_TILE_DESC_DIR") and num_tokens in (4032,4096,8064,8192)):
+                from .r6safe import dispatch
+            else:
+                from dispatch4 import dispatch
+            if not getattr(self, "_r4_logged", False):
+                print("R4_ROUTE_ACTIVE",num_tokens,flush=True)
+                self._r4_logged=True
+
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = dispatch(
+                hidden_states, topk_ids
+            )
+        else:
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+                hidden_states,
+                topk_ids,
+                scale=dynamic_scale,
+                active_num=num_tokens * self.top_k,
+                expert_num=global_num_experts,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[first_expert_idx, last_expert_idx],
+                quant_mode=quant_mode,
+                act_quant_type=act_quant_type,
+            )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 
@@ -470,11 +507,46 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        r6_library = os.getenv("QWEN4_R6_UNPERMUTE_SO")
+        weights = combine_metadata.topk_weights
+        idx = combine_metadata.expanded_row_idx
+        rows = weights.shape[0]
+        if (r6_library and 4032 <= rows <= 8192 and rows % 4 == 0
+                and self.num_experts_local == 256 and self.top_k == 8
+                and weights.shape == (rows, 8) and weights.dtype in (torch.bfloat16, torch.float32)
+                and hidden_states.shape == (rows * 8, 2048) and hidden_states.dtype == torch.bfloat16
+                and idx.dtype == torch.int32 and idx.numel() == rows * 8
+                and idx.is_contiguous() and hidden_states.is_contiguous() and weights.is_contiguous()
+                and idx.device == hidden_states.device == weights.device and idx.device.type == "npu"
+                and not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()):
+            from .r6_unperm import run, load
+            if not getattr(self, "_r6_unperm_seen", False):
+                print("R6_UNPERMUTE", rows, str(weights.dtype), r6_library, flush=True)
+                self._r6_unperm_seen = True
+            fused_path = os.getenv("QWEN4_R6_UNPERMUTE_HC_SO")
+            ctx = None
+            if (fused_path and rows % 16 == 0 and os.getenv("QWEN4_WP7_GATE_HC") == "1"):
+                from vllm_ascend.ops.triton.qwen4_exp.wp67 import _pending
+                ctx = _pending.get()
+            if (ctx is not None and ctx.out is None and ctx.a is not None
+                    and ctx.h.shape == (rows,8192) and ctx.a.shape == (rows,4)
+                    and torch.npu.current_stream() == ctx.main
+                    and all(t.is_contiguous() and t.dtype == torch.bfloat16 and t.device == idx.device
+                            for t in (ctx.h,ctx.a))):
+                if getattr(ctx, "r6_pending", None) is not None:
+                    raise RuntimeError("Repeated TP1 routed expert in one GateHC context")
+                # A non-owning alias supplies only shape and identity between the TP1
+                # routed return and try_gate_hc. It must never undergo a transform.
+                final_hidden_states = hidden_states[:rows]
+                ctx.r6_pending = (fused_path,hidden_states,idx,weights)
+            else:
+                final_hidden_states = run(load(r6_library), hidden_states, idx, weights)
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 

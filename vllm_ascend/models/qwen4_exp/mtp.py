@@ -15,9 +15,11 @@
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
 from collections.abc import Iterable
+from copy import copy
 from typing import Any
 
 import regex as re
+from vllm_ascend.mtp_prefill import cache_only
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -31,6 +33,7 @@ from vllm_ascend.utils import vllm_version_is
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from . import model as _model  # noqa: F401
+from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -47,7 +50,7 @@ def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
         return
 
     architectures = set(draft_model_config.architectures or ())
-    if "Qwen4ExpMTP" not in architectures:
+    if QWEN4_MTP_ARCHITECTURES.isdisjoint(architectures):
         return
 
     draft_text_config = draft_model_config.hf_text_config
@@ -156,6 +159,16 @@ def _make_draft_vllm_config(
     # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
     # graph capture cannot retain an undersized cache.
     _align_qwen4_exp_mtp_position_cache(vllm_config)
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "use_replayssm", False) or getattr(cache_config, "use_kda_recoverssm", False):
+        # Qwen4 MTP has only QSA self-attention layers and no GDN/Mamba state.
+        # Isolate target ReplaySSM flags before upstream replace(..., model_config=draft)
+        # re-runs VllmConfig.validate_mamba_cached_kernel on the draft architecture.
+        draft_cache_config = copy(vllm_config.cache_config)
+        draft_cache_config.use_replayssm = False
+        draft_cache_config.use_kda_recoverssm = False
+        vllm_config = copy(vllm_config)
+        vllm_config.cache_config = draft_cache_config
     if num_mtp_layers is None:
         draft_vllm_config = _upstream_make_draft_vllm_config(
             vllm_config,
@@ -226,6 +239,17 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         layer = self.layers[current_step_idx]
+        if (
+            not torch.compiler.is_compiling() and cache_only.get() and self.num_mtp_layers == 1 and spec_step_idx == 0
+            and intermediate_tensors is None and get_pp_group().is_last_rank
+            and not self.use_hc_sequence_parallel and not layer.use_hc_sequence_parallel
+            and layer.ple is None and layer.layer_type == "indexed_attention"
+            and getattr(layer.self_attn, "can_write_mtp_cache", lambda: False)()
+        ):
+            _, block_input, _ = layer.attn_hyper_connection.mix(hidden_states)
+            layer.self_attn.write_mtp_cache(positions, block_input)
+            # The parent returns before sampling or persisting draft hidden states.
+            return hidden_states[:, :hidden_size], hidden_states
         # Match the upstream transport contract: the drafter boundary is
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel:
