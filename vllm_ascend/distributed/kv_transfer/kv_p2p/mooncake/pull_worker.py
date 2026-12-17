@@ -506,8 +506,20 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             local_num_kv_heads = remote_num_kv_heads = 1
             fixed_total_num_kv_heads = 1
         elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-            local_num_kv_heads = self.block_shapes[local_layer_index][0][0]
-            remote_num_kv_heads = remote_metadata.block_shapes[remote_layer_index][0][0]
+            local_shape = self.block_shapes[local_layer_index][0]
+            remote_shape = remote_metadata.block_shapes[remote_layer_index][0]
+            local_num_kv_heads = (
+                local_shape[1]
+                if len(local_shape) == 3 and local_shape[1] == spec.num_kv_heads and local_shape[0] != spec.num_kv_heads
+                else local_shape[0]
+            )
+            remote_num_kv_heads = (
+                remote_shape[1]
+                if len(remote_shape) == 3
+                and remote_shape[1] == spec.num_kv_heads
+                and remote_shape[0] != spec.num_kv_heads
+                else remote_shape[0]
+            )
         else:
             raise NotImplementedError(f"Mooncake pull has no TP grouping rule for KV cache spec {type(spec).__name__}")
 
