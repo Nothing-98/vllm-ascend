@@ -522,11 +522,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape  # HND
         if shape[1] != heads:
             raise ValueError(f"MooncakeConnector KV block shape {shape} does not match the spec's {heads} KV heads.")
-        if heads != 1:
-            raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
         if not cache[0].is_contiguous():
-            raise ValueError("MooncakeConnector single-head NHD requires contiguous bytes within each KV block.")
-        return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
+            raise ValueError("MooncakeConnector NHD requires contiguous bytes within each KV block.")
+        if heads == 1:
+            return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
+        # Allow contiguous multi-head NHD for same-TP NHD-to-NHD whole-block transfer
+        # (e.g. TP=1 P/D both using BLNHC). Cross-TP or HND/NHD mismatches are caught
+        # by pull_worker's block_shape[0] / block_len checks.
+        return shape
 
     def _validate_kv_sharing_layers(
         self,

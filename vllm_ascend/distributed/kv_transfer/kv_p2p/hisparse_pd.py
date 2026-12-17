@@ -167,7 +167,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         length_chunks,
         pages_to_reorder,
     ):
-        row_bytes, components = self._host_pull_components(
+        row_bytes, components, remote_is_nhd = self._host_pull_components(
             spec, local_index, remote_index, remote_bases, remote_metadata
         )
         heads = spec.num_kv_heads if self._qsa else 1
@@ -202,7 +202,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 if self._append_host_page_reads(
                     local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
                 ):
-                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2], heads)
+                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2], heads, remote_is_nhd)
         if lengths:
             local_chunks.append(as_uint64_transfer_array(local_dsts))
             remote_chunks.append(as_uint64_transfer_array(remote_srcs))
@@ -233,21 +233,27 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         return True
 
     @staticmethod
-    def _reorder_host_pages(pages: dict[int, tuple[int, int, int, int]]) -> None:
+    def _reorder_host_pages(pages: dict[int, tuple[int, int, int, int, bool]]) -> None:
         # Reorder once after the READ has written all components into each page.
         # A retry must refill the page before reordering it again.
-        scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _, _ in pages.values()), dtype=np.uint8)
-        for local_page, (tokens, row_bytes, first_component_bytes, heads) in pages.items():
+        scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _, _, _ in pages.values()), dtype=np.uint8)
+        for local_page, (tokens, row_bytes, first_component_bytes, heads, remote_is_nhd) in pages.items():
             page_bytes = tokens * row_bytes
             page = np.frombuffer((ctypes.c_uint8 * page_bytes).from_address(local_page), dtype=np.uint8)
             source = scratch[:page_bytes]
             source[:] = page
-            # The two READs leave head-major components. Host rows pack K and V within each head.
+            # Host rows pack K and V within each head: [tokens, heads, 2 * head_bytes].
             rows = page.reshape(tokens, heads, -1)
             split = tokens * first_component_bytes
             first_head_bytes = first_component_bytes // heads
-            rows[..., :first_head_bytes] = source[:split].reshape(heads, tokens, -1).transpose(1, 0, 2)
-            rows[..., first_head_bytes:] = source[split:].reshape(heads, tokens, -1).transpose(1, 0, 2)
+            if remote_is_nhd:
+                # Remote P already stored NHD [tokens, heads, head_bytes]: no transpose needed.
+                rows[..., :first_head_bytes] = source[:split].reshape(tokens, heads, -1)
+                rows[..., first_head_bytes:] = source[split:].reshape(tokens, heads, -1)
+            else:
+                # Remote P stored HND [heads, tokens, head_bytes]: transpose to token-major.
+                rows[..., :first_head_bytes] = source[:split].reshape(heads, tokens, -1).transpose(1, 0, 2)
+                rows[..., first_head_bytes:] = source[split:].reshape(heads, tokens, -1).transpose(1, 0, 2)
 
     def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
         """Describe the producer components and their offsets within a D Host row."""
@@ -257,23 +263,37 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         page_bytes = self.block_lens[local_index][0]
         if self._qsa:
             tokens = spec.block_size
-            shape = (spec.num_kv_heads, tokens, spec.head_size)
+            hnd_shape = (spec.num_kv_heads, tokens, spec.head_size)
+            nhd_shape = (tokens, spec.num_kv_heads, spec.head_size)
             row_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
             sizes = remote_metadata.block_lens[remote_index]
             strides = remote_metadata.block_strides[remote_index]
+            remote_shapes = list(remote_metadata.block_shapes[remote_index])
+            if remote_shapes == [hnd_shape, hnd_shape]:
+                remote_is_nhd = False
+            elif remote_shapes == [nhd_shape, nhd_shape]:
+                remote_is_nhd = True
+            else:
+                raise ValueError(
+                    f"QSA HiSparse Pull requires matching K and V pages (got {remote_shapes}, "
+                    f"expected {[hnd_shape, hnd_shape]} or {[nhd_shape, nhd_shape]})"
+                )
             if (
                 len(bases) != 2
-                or list(remote_metadata.block_shapes[remote_index]) != [shape, shape]
                 or list(sizes) != [tokens * row_bytes] * 2
                 or page_bytes != 2 * tokens * row_bytes
             ):
                 raise ValueError("QSA HiSparse Pull requires matching K and V pages")
-            return 2 * row_bytes, [
-                (base, stride, row_bytes, i * row_bytes)
-                for i, (base, stride) in enumerate(zip(bases, strides, strict=True))
-            ]
+            return (
+                2 * row_bytes,
+                [
+                    (base, stride, row_bytes, i * row_bytes)
+                    for i, (base, stride) in enumerate(zip(bases, strides, strict=True))
+                ],
+                remote_is_nhd,
+            )
 
-        return _mla_components(
+        mla_row_bytes, mla_components = _mla_components(
             spec.block_size,
             bases,
             remote_metadata,
@@ -282,6 +302,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             spec,
             getattr(self, "model_config", None),
         )
+        return mla_row_bytes, mla_components, False
 
 
 def _mla_components(
