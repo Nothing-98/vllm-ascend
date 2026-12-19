@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -814,6 +815,15 @@ class AscendSharedExperts:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if (
+                os.getenv("QWEN4_WP7_GATE_HC") == "1"
+                and not torch.compiler.is_compiling()
+                and self.moe_config.tp_group.world_size == 1
+            ):
+                from vllm_ascend.ops.triton.qwen4_exp.wp67 import try_stage_shared_gate
+
+                if try_stage_shared_gate(shared_out, gate_out):
+                    return shared_out
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
