@@ -16,6 +16,7 @@
 #
 from __future__ import annotations
 
+import os
 import weakref
 
 import torch
@@ -492,6 +493,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         add is used unless a graph mode requires the multi-tensor form, which
         is decided once in ``__init__``.
         """
+        if (
+            os.getenv("QWEN4_WP7_GATE_HC") == "1"
+            and not torch.compiler.is_compiling()
+            and self.moe_config.tp_group.world_size == 1
+        ):
+            from vllm_ascend.ops.triton.qwen4_exp.wp67 import try_complete_gate_hc
+
+            staged = try_complete_gate_hc(shared_output, fused_output)
+            if staged is not None:
+                return staged
         if self._plain_tail_add:
             return shared_output + fused_output
         return torch._foreach_add([shared_output], [fused_output])[0]
