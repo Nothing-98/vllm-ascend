@@ -114,7 +114,7 @@ if (
         query_end: int,
         checkpoint_position: int,
         hash_block_size: int,
-        checkpoint_alignment: int,
+        checkpoint_alignment: int | None,
     ) -> bool:
         if not is_ascend_gdn_full_chunk_ckpt_enabled():
             return _orig_is_mamba_prefill_checkpoint_valid(
@@ -124,7 +124,7 @@ if (
                 hash_block_size=hash_block_size,
                 checkpoint_alignment=checkpoint_alignment,
             )
-        if hash_block_size <= 0 or checkpoint_alignment <= 0:
+        if checkpoint_alignment is None or hash_block_size <= 0 or checkpoint_alignment <= 0:
             return False
         return (
             checkpoint_position % hash_block_size == 0
@@ -198,7 +198,7 @@ if (
                 num_new_local_computed_tokens,
                 num_external_computed_tokens,
             )
-        if ckpt_align > 1:
+        if ckpt_align is not None and ckpt_align > 1:
             aligned_ckpt_end = start + (end - start) // ckpt_align * ckpt_align
             if aligned_ckpt_end >= checkpoint_position:
                 end = aligned_ckpt_end

@@ -80,6 +80,7 @@ def test_full_chunk_and_mixed_batch_64_alignment(monkeypatch):
     s2 = sched._mamba_block_aligned_split(_make_req(s1, 8000), 8000 - s1)
     assert (s1, s2) == (4096, 3904)
     assert kv_cache_interface.is_mamba_prefill_checkpoint_valid(4096, 8000, 7680, 640, 64) is True
+    assert kv_cache_interface.is_mamba_prefill_checkpoint_valid(0, 4096, 3840, 640, None) is False
 
     # Mixed-batch budget=4095: Step 1 floors to 4032 (64-aligned) so Step 2 hits 7680.
     m1 = sched._mamba_block_aligned_split(_make_req(0, 8000), 4095)
