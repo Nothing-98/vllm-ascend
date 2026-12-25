@@ -731,8 +731,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _forward_core(
         self,
         mixed_qkv: torch.Tensor,
-        b: torch.Tensor,
-        a: torch.Tensor,
+        b: torch.Tensor | None,
+        a: torch.Tensor | None,
         core_attn_out: torch.Tensor,
         z: torch.Tensor | None = None,
         norm_scatter_out: torch.Tensor | None = None,
@@ -783,8 +783,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
-        b = b[:num_actual_tokens]
-        a = a[:num_actual_tokens]
+        if b is not None:
+            b = b[:num_actual_tokens]
+        if a is not None:
+            a = a[:num_actual_tokens]
 
         # Select the input layout before splitting QKV. The original Triton
         # path keeps contiguous heads and a separate output buffer.
@@ -1184,13 +1186,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_query_start_loc is not None
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
-            assert a_non_spec is not None
-            assert b_non_spec is not None
+            has_precomputed_gates = precomputed_g is not None and precomputed_beta is not None
+            if not has_precomputed_gates:
+                assert a_non_spec is not None
+                assert b_non_spec is not None
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]
                     key_non_spec = key_non_spec[:, num_decode_tokens:]
                     value_non_spec = value_non_spec[:, num_decode_tokens:]
+                assert a_non_spec is not None
+                assert b_non_spec is not None
                 a_non_spec = a_non_spec[num_decode_tokens:]
                 b_non_spec = b_non_spec[num_decode_tokens:]
 
@@ -1213,7 +1219,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
-            if precomputed_g is not None and precomputed_beta is not None and not use_chunk32:
+            if has_precomputed_gates and not use_chunk32:
                 g_non_spec, beta_non_spec = precomputed_g, precomputed_beta
             elif not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
@@ -1223,6 +1229,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     g_non_spec = g_non_spec[:, num_decode_tokens:]
                     beta_non_spec = beta_non_spec[:, num_decode_tokens:]
             else:
+                assert a_non_spec is not None
+                assert b_non_spec is not None
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
                     a_non_spec.contiguous(),
@@ -1493,17 +1501,16 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
     local_v_heads = layer.num_v_heads // layer.tp_size
     attn_meta = (fwd_ctx.attn_metadata or {}).get(layer.prefix)
-    # Pure unpadded prefill: fuse prepare + gating into 1 Triton kernel & skip redundant core_attn_out zero-fill.
+    # Pure unpadded prefill: fuse prepare + gating into one kernel and skip
+    # redundant core_attn_out zero-fill (chunk32 consumes raw beta instead).
     if (
         attn_meta is not None
         and attn_meta.num_prefills > 0
         and attn_meta.num_decodes == 0
         and attn_meta.num_spec_decodes == 0
         and mixed_qkvz.shape[0] == attn_meta.num_actual_tokens
-        and mixed_qkvz.dtype == torch.bfloat16
-        and mixed_ba.dtype == torch.bfloat16
-        and local_v_heads in (4, 8, 16, 32)
         and layer.dt_bias is not None
+        and not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
     ):
         mixed_qkv, z, pre_g, pre_beta = fused_gdn_prepare_and_gating(
             mixed_qkvz,
@@ -1514,11 +1521,10 @@ def qwen_gdn_packed_attention_core_norm_with_output(
             local_v_heads,
             layer.head_v_dim,
         )
-        dummy_ba = mixed_ba[:, :local_v_heads]
         layer._forward_core(
             mixed_qkv,
-            dummy_ba,
-            dummy_ba,
+            None,
+            None,
             core_attn_out,
             z=z,
             precomputed_g=pre_g,

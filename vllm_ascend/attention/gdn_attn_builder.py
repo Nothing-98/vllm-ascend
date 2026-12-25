@@ -35,6 +35,11 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.gdn_checkpoint import (
+    compute_fla_checkpoint_rows,
+    has_aligned_fla_checkpoints,
+    supports_fla_gdn_checkpoints,
+)
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
@@ -408,6 +413,7 @@ def _split_gdn_batch(
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
+    _uses_fla_gdn_checkpoints: bool = False
 
     def _supports_block_table_update(self) -> bool:
         # Derived builders can own additional per-group state (e.g. RecoverSSM).
@@ -443,6 +449,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
         self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
+        self._uses_fla_gdn_checkpoints = (
+            self._ascend_gdn_checkpoints
+            and device.type == "npu"
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and supports_fla_gdn_checkpoints()
+        )
         if self._ascend_gdn_checkpoints and (
             not layer_names
             or not all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
@@ -1249,6 +1261,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
         checkpoint = None
+        fla_checkpoint_rows: torch.Tensor | None = None
         active_prefill_rows = None
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
         if num_prefills > 0:
@@ -1288,12 +1301,23 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                    if self._uses_fla_gdn_checkpoints and any(checkpoint.offsets):
+                        starts = prefill_query_start_loc_cpu.tolist()
+                        if has_aligned_fla_checkpoints(checkpoint.offsets, starts):
+                            fla_checkpoint_rows = torch.tensor(
+                                compute_fla_checkpoint_rows(checkpoint.offsets, starts),
+                                dtype=torch.int32,
+                                device="cpu",
+                            ).to(query_start_loc.device, non_blocking=True)
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                    build_device_metadata=(
+                        self.build_device_chunk_metadata
+                        or (self._ascend_gdn_checkpoints and not self._uses_fla_gdn_checkpoints)
+                    ),
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
@@ -1371,6 +1395,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        attn_metadata.fla_checkpoint_rows = fla_checkpoint_rows
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs

@@ -202,34 +202,25 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         torch.testing.assert_close(result[6], v_new)
 
 
-def test_run_fla_prefill_single_pass_varlen_checkpoint_rows(monkeypatch):
-    """Single-pass FLA checkpoint path avoids splitting and computes exact chunk rows."""
-    q = torch.randn(1, 351, 4, 128, dtype=torch.bfloat16)
-    k = torch.randn_like(q)
-    v = torch.randn(1, 351, 8, 128, dtype=torch.bfloat16)
-    g = torch.randn(1, 351, 8, dtype=torch.float32)
-    beta = torch.randn(1, 351, 8, dtype=torch.bfloat16)
-    initial_state = torch.zeros(2, 8, 128, 128, dtype=torch.float32)
-    states = torch.zeros_like(initial_state)
-    h_buf = torch.randn(1, 7, 8, 128, 128, dtype=torch.bfloat16)
-    chunk = SimpleNamespace(cu_seqlens_host=(0, 151, 351))
-    checkpoint = SimpleNamespace(offsets=(64, 128), checkpoint_offsets=torch.tensor([64, 128], dtype=torch.int32))
-
-    calls = []
-
-    def fake_fla_prefill(**kwargs):
-        calls.append(kwargs)
-        assert kwargs["return_intermediate_states"] is True
-        return torch.zeros_like(v), torch.ones_like(initial_state), h_buf
-
-    monkeypatch.setattr(gdn_checkpoint.DeviceOperator, "fla_gdn_prefill", staticmethod(fake_fla_prefill))
-    out, final, h_flat, rows_t = gdn_checkpoint._run_fla_prefill(
-        (q, k, v, g, beta), initial_state, chunk, checkpoint, states, torch.float32, fused_fwd=object()
-    )
-    assert len(calls) == 1
-    assert out.shape == v.shape
-    assert final.shape == initial_state.shape
-    assert h_flat.shape == (7, 8, 128, 128)
+def test_compute_fla_checkpoint_rows_varlen_and_alignment():
+    """Verify varlen chunk-row mapping and alignment check for single-pass FLA checkpoints."""
+    starts = (0, 151, 351)
     # seq0 len=151 -> ceil(151/64)=3 chunks; offset=64 -> row 1.
     # seq1 starts at chunk 3; offset=128 -> row 3 + 2 = 5.
-    assert rows_t.tolist() == [1, 5]
+    assert gdn_checkpoint.has_aligned_fla_checkpoints((64, 128), starts) is True
+    assert gdn_checkpoint.compute_fla_checkpoint_rows((64, 128), starts) == [1, 5]
+    assert gdn_checkpoint.compute_fla_checkpoint_rows((0, 64), starts) == [0, 4]
+    assert gdn_checkpoint.has_aligned_fla_checkpoints((32, 128), starts) is False
+    assert gdn_checkpoint.has_aligned_fla_checkpoints((192, 0), starts) is False
+
+
+def test_fused_gdn_prepare_and_gating_validates_stride_contract():
+    """Public fused_gdn_prepare_and_gating validates feature contiguity at entry."""
+    from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare_and_gating
+
+    qkvz = torch.empty((4, 16), dtype=torch.bfloat16)
+    ba_non_contig = torch.empty((4, 8), dtype=torch.bfloat16)[:, ::2]
+    a_log = torch.zeros(2, dtype=torch.float32)
+    dt_bias = torch.zeros(2, dtype=torch.float32)
+    with pytest.raises(ValueError, match="contiguous"):
+        fused_gdn_prepare_and_gating(qkvz, ba_non_contig, a_log, dt_bias, qkv_width=8, num_v_heads=2, head_v_dim=4)

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """GDN checkpoint export from FP32 chunk-start recurrent states."""
 
-from functools import lru_cache
+from collections.abc import Sequence
 
 import torch
 from vllm.logger import logger
@@ -75,95 +75,34 @@ def ensure_gdn_checkpoint_workspace(layer, tensor):
         layer._ascend_checkpoint_workspace = tensor.new_empty(shape, dtype=torch.float32)
 
 
-@lru_cache(maxsize=32)
-def _segment_metadata(lengths: tuple[int, ...]):
-    # All GDN layers in a batch share the same host descriptors.
-    from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+def supports_fla_gdn_checkpoints() -> bool:
+    """Return True when the active A2/A3 runtime can export checkpoints via FLA."""
+    profile = get_current_hardware_profile()
+    if profile.device_adaptor_family != DeviceAdaptorFamily.STANDARD or not profile.supports(
+        HardwareCapability.FLA_GDN_PREFILL
+    ):
+        return False
+    from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
 
-    starts = torch.tensor((0, *lengths), dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32)
-    return _build_non_spec_chunked_prefill_metadata(None, starts, starts.device, build_device_metadata=False)
+    return _get_fla_gdn_prefill_op() is not None
 
 
-def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype, fused_fwd):
-    scale = inputs[1].shape[-1] ** -0.5
-
-    def run(tensors, state, meta, *, return_intermediate: bool = False):
-        return DeviceOperator.fla_gdn_prefill(
-            q=tensors[0],
-            k=tensors[1],
-            v=tensors[2],
-            g=tensors[3],
-            beta=tensors[4],
-            initial_state=state,
-            scale=scale,
-            prebuilt_meta=meta,
-            fused_fwd=fused_fwd,
-            return_intermediate_states=return_intermediate,
-        )
-
-    if checkpoint is None or not any(checkpoint.offsets):
-        return run(inputs, initial_state, chunk, return_intermediate=False)
-
-    offsets = checkpoint.offsets
-    starts = chunk.cu_seqlens_host
-    # Fast single-pass path: keep contiguous BNSD inputs untouched and extract
-    # chunk-start recurrent states directly from ChunkFwdH intermediate buffer `h`.
-    can_single_pass = all(
+def has_aligned_fla_checkpoints(offsets: Sequence[int], starts: Sequence[int]) -> bool:
+    return all(
         off == 0 or (off % GDN_CHECKPOINT_ALIGNMENT == 0 and off < int(starts[row + 1]) - int(starts[row]))
         for row, off in enumerate(offsets)
     )
-    if can_single_pass:
-        output, final, h_all = run(inputs, initial_state, chunk, return_intermediate=True)
-        h_flat = h_all.squeeze(0) if h_all.ndim == 5 else h_all
-        chunk_start = 0
-        ckpt_rows = []
-        for row, offset in enumerate(offsets):
-            seq_len = int(starts[row + 1]) - int(starts[row])
-            if offset > 0:
-                ckpt_rows.append(chunk_start + (int(offset) // GDN_CHECKPOINT_ALIGNMENT))
-            else:
-                ckpt_rows.append(0)
-            chunk_start += (seq_len + GDN_CHECKPOINT_ALIGNMENT - 1) // GDN_CHECKPOINT_ALIGNMENT
-        # Pass h_flat + ckpt_rows directly so the exporter reads h without an extra copy.
-        rows_t = torch.tensor(ckpt_rows, dtype=torch.int32, device=h_flat.device)
-        return output, final, h_flat, rows_t
 
-    # Fallback: split only rows with a non-aligned checkpoint.
-    prefixes, suffixes, rows = [], [], []
+
+def compute_fla_checkpoint_rows(offsets: Sequence[int], starts: Sequence[int]) -> list[int]:
+    """Map each request's chunk-aligned checkpoint offset to its flat chunk row in `h`."""
+    chunk_start = 0
+    ckpt_rows: list[int] = []
     for row, offset in enumerate(offsets):
-        start, end = starts[row], starts[row + 1]
-        prefixes.append((start, start + offset if offset else end))
-        if offset:
-            rows.append(row)
-            suffixes.append((start + offset, end))
-
-    def segments(spans):
-        if len(spans) == 1:
-            start, end = spans[0]
-            return tuple(t[:, start:end] for t in inputs)
-        return tuple(torch.cat([t[:, start:end] for start, end in spans], dim=1) for t in inputs)
-
-    lengths = tuple(end - start for start, end in prefixes)
-    output, final = run(segments(prefixes), initial_state, _segment_metadata(lengths))
-    if final.dtype != cache_dtype:
-        valid = checkpoint.checkpoint_offsets.to(device=final.device).view(-1, 1, 1, 1) > 0
-        states.copy_(torch.where(valid, final.to(cache_dtype).to(final.dtype), final))
-    else:
-        states.copy_(final)
-    suffix_lengths = tuple(end - start for start, end in suffixes)
-    suffix_state = states if len(rows) == len(offsets) else states[rows]
-    tail, tail_final = run(segments(suffixes), suffix_state.to(initial_state.dtype), _segment_metadata(suffix_lengths))
-    if len(offsets) == 1:
-        return torch.cat((output, tail), dim=1), tail_final
-
-    parts = []
-    tails = iter(tail.split(suffix_lengths, dim=1))
-    for prefix, offset in zip(output.split(lengths, dim=1), offsets):
-        parts.append(prefix)
-        if offset:
-            parts.append(next(tails))
-    final[rows] = tail_final
-    return torch.cat(parts, dim=1), final
+        seq_len = int(starts[row + 1]) - int(starts[row])
+        ckpt_rows.append(chunk_start + int(offset) // GDN_CHECKPOINT_ALIGNMENT if offset > 0 else 0)
+        chunk_start += (seq_len + GDN_CHECKPOINT_ALIGNMENT - 1) // GDN_CHECKPOINT_ALIGNMENT
+    return ckpt_rows
 
 
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):
@@ -171,27 +110,41 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     cu_seqlens = metadata.prefill_query_start_loc
     states = None if checkpoint is None else layer._ascend_checkpoint_workspace[: initial_state.shape[0]]
     chunk = metadata.non_spec_prefill_metadata.chunk
-    profile = get_current_hardware_profile()
-    fused_fwd = None
-    if (
+    use_fla = (
         q.device.type == "npu"
         and q.dtype == torch.bfloat16
-        and profile.device_adaptor_family == DeviceAdaptorFamily.STANDARD
-        and profile.supports(HardwareCapability.FLA_GDN_PREFILL)
-        and (checkpoint is None or getattr(checkpoint, "offsets", None) is not None)
-    ):
-        from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
-
-        fused_fwd = _get_fla_gdn_prefill_op()
-
+        and supports_fla_gdn_checkpoints()
+        and (checkpoint is None or has_aligned_fla_checkpoints(checkpoint.offsets, chunk.cu_seqlens_host))
+    )
     direct_ckpt = None
     direct_rows = None
-    if fused_fwd is not None:
-        fla_res = _run_fla_prefill(
-            (q, k, v, g, beta), initial_state, chunk, checkpoint, states, layer.kv_cache[1].dtype, fused_fwd
+    if use_fla:
+        from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
+
+        need_ckpt = checkpoint is not None and any(checkpoint.offsets)
+        fla_res = DeviceOperator.fla_gdn_prefill(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            scale=k.shape[-1] ** -0.5,
+            prebuilt_meta=chunk,
+            fused_fwd=_get_fla_gdn_prefill_op(),
+            return_intermediate_states=need_ckpt,
         )
-        if len(fla_res) == 4:
-            output, final_state, direct_ckpt, direct_rows = fla_res
+        if need_ckpt:
+            output, final_state, h_all = fla_res
+            # ChunkFwdH emits [B=1, NT, Hv, Dk, Dv] for varlen prefill.
+            direct_ckpt = h_all[0]
+            direct_rows = getattr(metadata, "fla_checkpoint_rows", None)
+            if direct_rows is None:
+                direct_rows = torch.tensor(
+                    compute_fla_checkpoint_rows(checkpoint.offsets, chunk.cu_seqlens_host),
+                    dtype=torch.int32,
+                    device=direct_ckpt.device,
+                )
         else:
             output, final_state = fla_res
     else:
