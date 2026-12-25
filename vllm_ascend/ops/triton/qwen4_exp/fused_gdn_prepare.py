@@ -190,3 +190,94 @@ def fused_gdn_prepare(
 
     z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core_attn_out
+
+
+@triton.jit
+def _fused_gdn_prepare_gating_kernel(
+    qkv_ptr,
+    g_ptr,
+    beta_ptr,
+    packed_ptr,
+    ba_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    tokens,
+    total_tasks,
+    packed_s0,
+    ba_s0,
+    WIDTH: tl.constexpr,
+    HEADS: tl.constexpr,
+    FEATURE_BLOCKS: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_FEATURES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    h_offs = tl.arange(0, HEADS)
+    a_log_val = tl.load(a_log_ptr + h_offs).to(tl.float32)
+    neg_exp_a_log = -tl.exp(a_log_val)
+    dt_bias_val = tl.load(dt_bias_ptr + h_offs).to(tl.float32)
+
+    for task_id in range(pid, total_tasks, num_progs):
+        tb = task_id // FEATURE_BLOCKS
+        fb = task_id % FEATURE_BLOCKS
+        t_offs = tb * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+        t_mask = t_offs < tokens
+        f_offs = fb * BLOCK_FEATURES + tl.arange(0, BLOCK_FEATURES)
+        f_mask = f_offs < WIDTH
+        mask = t_mask[:, None] & f_mask[None, :]
+        vals = tl.load(packed_ptr + t_offs[:, None] * packed_s0 + f_offs[None, :], mask=mask)
+        tl.store(qkv_ptr + t_offs[:, None] * WIDTH + f_offs[None, :], vals, mask=mask)
+        if fb == 0:
+            ba_base = ba_ptr + t_offs[:, None] * ba_s0
+            b_val = tl.load(ba_base + h_offs[None, :], mask=t_mask[:, None]).to(tl.float32)
+            a_val = tl.load(ba_base + HEADS + h_offs[None, :], mask=t_mask[:, None]).to(tl.float32)
+            x = a_val + dt_bias_val[None, :]
+            sp = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+            g_val = neg_exp_a_log[None, :] * sp
+            beta_val = tl.sigmoid(b_val)
+            out_off = t_offs[:, None] * HEADS + h_offs[None, :]
+            tl.store(g_ptr + out_off, g_val, mask=t_mask[:, None])
+            tl.store(beta_ptr + out_off, beta_val.to(beta_ptr.dtype.element_ty), mask=t_mask[:, None])
+
+
+def fused_gdn_prepare_and_gating(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    qkv_width: int,
+    num_v_heads: int,
+    head_v_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-kernel fused QKV unpack + GDN gating (skips redundant core_attn_out zero-fill for pure prefill)."""
+    num_tokens = mixed_qkvz.shape[0]
+    mixed_qkv = torch.empty((num_tokens, qkv_width), dtype=mixed_qkvz.dtype, device=mixed_qkvz.device)
+    g = torch.empty((1, num_tokens, num_v_heads), dtype=torch.float32, device=mixed_qkvz.device)
+    beta = torch.empty((1, num_tokens, num_v_heads), dtype=mixed_ba.dtype, device=mixed_qkvz.device)
+    if num_tokens > 0:
+        block_tokens, block_features = 16, 1024
+        feature_blocks = triton.cdiv(qkv_width, block_features)
+        total_tasks = triton.cdiv(num_tokens, block_tokens) * feature_blocks
+        init_device_properties_triton()
+        grid = (min(get_vectorcore_num(), total_tasks),)
+        _fused_gdn_prepare_gating_kernel[grid](
+            mixed_qkv,
+            g,
+            beta,
+            mixed_qkvz,
+            mixed_ba,
+            a_log,
+            dt_bias,
+            num_tokens,
+            total_tasks,
+            mixed_qkvz.stride(0),
+            mixed_ba.stride(0),
+            qkv_width,
+            num_v_heads,
+            feature_blocks,
+            block_tokens,
+            block_features,
+        )
+    z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
+    return mixed_qkv, z, g, beta

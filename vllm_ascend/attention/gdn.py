@@ -62,20 +62,10 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
-from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
+from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare, fused_gdn_prepare_and_gating
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
-from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
-_GDN_BA_STREAM: torch.npu.Stream | None = None
-
-
-def _gdn_ba_stream() -> torch.npu.Stream:
-    """Share one persistent auxiliary projection stream across GDN layers."""
-    global _GDN_BA_STREAM
-    if _GDN_BA_STREAM is None:
-        _GDN_BA_STREAM = torch_npu.npu.Stream()
-    return _GDN_BA_STREAM
 
 
 @lru_cache(maxsize=1)
@@ -610,23 +600,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
-                    # Stream/event lifetime operations are eager-only and cannot
-                    # be represented in the FX graph used for ACLGraph capture.
-                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                    packed_ba, _ = self.in_proj_ba(hidden_states)
-                else:
-                    main_stream = torch.npu.current_stream()
-                    ba_stream = _gdn_ba_stream()
-                    hidden_ready = main_stream.record_event()
-                    hidden_states.record_stream(ba_stream)
-                    with npu_stream_switch(ba_stream):
-                        ba_stream.wait_event(hidden_ready)
-                        packed_ba, _ = self.in_proj_ba(hidden_states)
-                        ba_ready = ba_stream.record_event()
-                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                    packed_ba.record_stream(main_stream)
-                    main_stream.wait_event(ba_ready)
+                # Serial main-stream execution avoids ~90us Ascend dual-stream event sync
+                # & AICore contention (verified faster at T=950..16279 on A3).
+                packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                packed_ba, _ = self.in_proj_ba(hidden_states)
                 num_tokens = packed_qkvz.size(0)
             elif not self.gqa_interleaved_layout:
                 mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -763,6 +740,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_mask: torch.Tensor | None = None,
         *,
         skip_spec: bool = False,
+        precomputed_g: torch.Tensor | None = None,
+        precomputed_beta: torch.Tensor | None = None,
     ) -> None:
         """
         Core attention computation (called by custom op).
@@ -1234,7 +1213,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
-            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
+            if precomputed_g is not None and precomputed_beta is not None and not use_chunk32:
+                g_non_spec, beta_non_spec = precomputed_g, precomputed_beta
+            elif not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
                 # decode, prefill reuses the suffix of the ordinary gates.
                 assert g_non_spec is not None and beta_non_spec is not None
@@ -1507,13 +1488,48 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     layer_name: str,
     is_prefill: bool,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+    fwd_ctx = get_forward_context()
+    layer = fwd_ctx.no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    local_v_heads = layer.num_v_heads // layer.tp_size
+    attn_meta = (fwd_ctx.attn_metadata or {}).get(layer.prefix)
+    # Pure unpadded prefill: fuse prepare + gating into 1 Triton kernel & skip redundant core_attn_out zero-fill.
+    if (
+        attn_meta is not None
+        and attn_meta.num_prefills > 0
+        and attn_meta.num_decodes == 0
+        and attn_meta.num_spec_decodes == 0
+        and mixed_qkvz.shape[0] == attn_meta.num_actual_tokens
+        and mixed_qkvz.dtype == torch.bfloat16
+        and mixed_ba.dtype == torch.bfloat16
+        and local_v_heads in (4, 8, 16, 32)
+        and layer.dt_bias is not None
+    ):
+        mixed_qkv, z, pre_g, pre_beta = fused_gdn_prepare_and_gating(
+            mixed_qkvz,
+            mixed_ba,
+            layer.A_log,
+            layer.dt_bias,
+            qkv_width,
+            local_v_heads,
+            layer.head_v_dim,
+        )
+        dummy_ba = mixed_ba[:, :local_v_heads]
+        layer._forward_core(
+            mixed_qkv,
+            dummy_ba,
+            dummy_ba,
+            core_attn_out,
+            z=z,
+            precomputed_g=pre_g,
+            precomputed_beta=pre_beta,
+        )
+        return
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,
         qkv_width,
-        layer.num_v_heads // layer.tp_size,
+        local_v_heads,
         layer.head_v_dim,
         core_attn_out=core_attn_out,
     )
