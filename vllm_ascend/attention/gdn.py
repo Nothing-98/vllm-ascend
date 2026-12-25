@@ -194,6 +194,8 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
         result = process_weights_after_loading(*args, **kwargs)
         _pack_conv_weights(conv1d)
         _refresh_recurrent_gate_bias(layer)
+        from vllm_ascend.models.qwen4_exp.mega_kernels import prepare_gdn_mega_layer
+        prepare_gdn_mega_layer(layer)
         return result
 
     quant_method.process_weights_after_loading = process_weights_and_pack
@@ -1091,30 +1093,53 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         verify_out: torch.Tensor | None = None
+        mega_norm_fused = False
         if has_spec_decode:
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
                 assert value_spec is not None
-                # With gated normalization, the final buffer must not alias its input.
-                if use_tilelang and not is_mixed_batch and z is None:
+                from vllm_ascend.models.qwen4_exp.mega_kernels import try_gdn_verify_v2
+                _mv_res = None
+                if not is_mixed_batch and norm_scatter_out is None:
+                    _mv_res = try_gdn_verify_v2(
+                        self.A_log, a_spec, b_spec, self.dt_bias,
+                        query_spec, key_spec, value_spec,
+                        checkpoint_state=ssm_state,
+                        replay_cache=self_kv_cache[2],
+                        query_start_loc=spec_causal_conv1d_meta.query_start_loc,
+                        state_indices=spec_state_indices_tensor[:, 0],
+                        spec_query_len=self.num_spec + 1,
+                        z=z[:num_actual_tokens] if z is not None else None,
+                        norm_weight=self.norm.weight if z is not None else None,
+                        norm_eps=self.norm.eps if z is not None else 1e-6,
+                        out_buf=core_attn_out[:num_actual_tokens],
+                        null_block_id=0,
+                        layer=self,
+                    )
+                if _mv_res is not None:
+                    core_attn_out_spec, mega_norm_fused = _mv_res
                     verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
-                core_attn_out_spec = gdn_recoverssm_verify(
-                    self.A_log,
-                    a_spec,
-                    b_spec,
-                    self.dt_bias,
-                    query_spec,
-                    key_spec,
-                    value_spec,
-                    checkpoint_state=ssm_state,
-                    replay_cache=self_kv_cache[2],
-                    query_start_loc=spec_causal_conv1d_meta.query_start_loc,
-                    state_indices=spec_state_indices_tensor[:, 0],
-                    spec_query_len=self.num_spec + 1,
-                    use_tilelang=use_tilelang,
-                    out=verify_out,
-                )
+                else:
+                    # With gated normalization, the final buffer must not alias its input.
+                    if use_tilelang and not is_mixed_batch and z is None:
+                        verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                    core_attn_out_spec = gdn_recoverssm_verify(
+                        self.A_log,
+                        a_spec,
+                        b_spec,
+                        self.dt_bias,
+                        query_spec,
+                        key_spec,
+                        value_spec,
+                        checkpoint_state=ssm_state,
+                        replay_cache=self_kv_cache[2],
+                        query_start_loc=spec_causal_conv1d_meta.query_start_loc,
+                        state_indices=spec_state_indices_tensor[:, 0],
+                        spec_query_len=self.num_spec + 1,
+                        use_tilelang=use_tilelang,
+                        out=verify_out,
+                    )
             else:
                 assert g_spec is not None
                 assert beta_spec is not None
@@ -1227,8 +1252,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL
+            from vllm_ascend.models.qwen4_exp.mega_kernels import is_gdn_prefill_enabled as _is_mega_gdn_pre
+            _pm_v5 = getattr(attn_metadata.non_spec_prefill_metadata, 'chunk', None)
+            _cu_h_v5 = getattr(_pm_v5, 'cu_seqlens_host', None)
+            _use_mega_v5 = (
+                _is_mega_gdn_pre()
+                and query_non_spec.shape[1] >= 256
+                and _cu_h_v5 is not None
+                and len(_cu_h_v5) >= 2
+                and all((_cu_h_v5[i + 1] - _cu_h_v5[i]) > 0 and (_cu_h_v5[i + 1] - _cu_h_v5[i]) % 64 == 0 for i in range(len(_cu_h_v5) - 1))
+            )
+            use_fla_gdn_prefill = (
+                not _use_mega_v5
+                and supports_fused_prefill
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
@@ -1253,8 +1290,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
+            from vllm_ascend.models.qwen4_exp.mega_kernels import is_gdn_prefill_enabled
             use_fused_chunk = (
-                fla_gdn_prefill_op is None
+                not _use_mega_v5
+                and fla_gdn_prefill_op is None
                 and supports_fused_prefill
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
@@ -1339,19 +1378,30 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 else:
                     initial_state = ssm_state[prefill_state_indices]
                     clear_ssm_states(initial_state, prefill_has_initial_state)
-                (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state.transpose(-1, -2).contiguous(),
-                    output_final_state=True,
-                    cu_seqlens=prefill_query_start_loc,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    head_first=False,
-                    use_qk_l2norm_in_kernel=True,
+                from vllm_ascend.models.qwen4_exp.mega_kernels import (
+                    pop_gdn_prefill_norm_done,
+                    set_gdn_prefill_norm_ctx,
                 )
+                _can_fuse_pre_ng = (not has_spec_decode and not split_non_spec and z is not None and norm_scatter_out is None)
+                if _can_fuse_pre_ng:
+                    set_gdn_prefill_norm_ctx(z[:num_actual_tokens], self.norm.weight, self.norm.eps, core_attn_out[:num_actual_tokens])
+                try:
+                    (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        g=g_non_spec,
+                        beta=beta_non_spec,
+                        initial_state=initial_state.transpose(-1, -2).contiguous(),
+                        output_final_state=True,
+                        cu_seqlens=prefill_query_start_loc,
+                        prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                        head_first=False,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                finally:
+                    if _can_fuse_pre_ng and pop_gdn_prefill_norm_done():
+                        mega_norm_fused = True
                 final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
                 if padded_state:
                     scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
@@ -1399,7 +1449,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_out = core_attn_out_spec.squeeze(0)
         else:
             recurrent_out = core_attn_out_non_spec.squeeze(0)
-        if z is None:
+        if mega_norm_fused:
+            if recurrent_out.data_ptr() != core_attn_out[:num_actual_tokens].data_ptr():
+                core_attn_out[:num_actual_tokens].copy_(recurrent_out)
+        elif z is None:
             if verify_out is None or core_attn_out_spec is not verify_out:
                 core_attn_out[:num_actual_tokens] = recurrent_out
         elif norm_scatter_out is not None:

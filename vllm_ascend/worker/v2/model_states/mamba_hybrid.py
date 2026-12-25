@@ -510,6 +510,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         else:
             self.attn_metadata = build_metadata()
         if self.recoverssm is not None:
+            from vllm_ascend.models.qwen4_exp.mega_kernels import wait_gdn_commit
+            wait_gdn_commit()
             self.recoverssm.record_step(self.attn_metadata, attn_groups, for_capture=for_capture)
         return self.attn_metadata
 

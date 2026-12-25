@@ -92,6 +92,9 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     weights = torch.empty_like(padded_scales)
     if tokens == 0:
         return padded_codes, padded_scales, weights
+    from vllm_ascend.models.qwen4_exp.mega_kernels import try_qli_prep
+    if try_qli_prep(query, padded_codes, padded_scales, weights, float(INT8_C8_QUANT_MAX), float(INT8_C8_SCALE_MIN)):
+        return padded_codes, padded_scales, weights
     weight = 1.0 / math.sqrt(dim)
     cores = min(tokens, get_vectorcore_num())
     head_block = min(triton.next_power_of_2(max(heads, 2)), _MAX_HEAD_BLOCK)
