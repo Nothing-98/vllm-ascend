@@ -55,3 +55,55 @@ if _can_launch_triton_batch_memcpy():
     mamba_utils.batch_memcpy_kernel = batch_memcpy_kernel
     mamba_utils.batch_memcpy = _batch_memcpy_triton
     mamba_utils.postprocess_mamba_fused_kernel = postprocess_mamba_fused_kernel
+
+
+try:
+    from vllm.model_executor.layers.mamba import checkpoint as _mamba_ckpt_mod
+except ImportError:
+    _mamba_ckpt_mod = None
+
+if _mamba_ckpt_mod is not None and hasattr(_mamba_ckpt_mod, "MambaPrefillCheckpointExporter"):
+    from vllm_ascend.ops.triton.mamba.checkpoint_export import try_fast_export_mamba_checkpoint
+
+    _orig_checkpoint_export = _mamba_ckpt_mod.MambaPrefillCheckpointExporter.export
+    _null_block_id = getattr(_mamba_ckpt_mod, "NULL_BLOCK_ID", -1)
+
+    def _ascend_checkpoint_export(
+        self,
+        checkpoint,
+        *,
+        raw_qkv,
+        conv_state,
+        cu_seqlens,
+        recurrent_checkpoint=None,
+        recurrent_state=None,
+        recurrent_rows=None,
+        token_indices=None,
+    ):
+        state_len = self.state_len if self.state_len is not None else conv_state.shape[-1]
+        if try_fast_export_mamba_checkpoint(
+            state_len,
+            checkpoint,
+            raw_qkv=raw_qkv,
+            conv_state=conv_state,
+            cu_seqlens=cu_seqlens,
+            recurrent_checkpoint=recurrent_checkpoint,
+            recurrent_state=recurrent_state,
+            recurrent_rows=recurrent_rows,
+            token_indices=token_indices,
+            null_block_id=_null_block_id,
+        ):
+            return
+        _orig_checkpoint_export(
+            self,
+            checkpoint,
+            raw_qkv=raw_qkv,
+            conv_state=conv_state,
+            cu_seqlens=cu_seqlens,
+            recurrent_checkpoint=recurrent_checkpoint,
+            recurrent_state=recurrent_state,
+            recurrent_rows=recurrent_rows,
+            token_indices=token_indices,
+        )
+
+    _mamba_ckpt_mod.MambaPrefillCheckpointExporter.export = _ascend_checkpoint_export
