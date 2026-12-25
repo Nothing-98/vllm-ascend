@@ -1278,6 +1278,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 prefill_state_indices = non_spec_state_indices_tensor
 
             assert prefill_query_start_loc_cpu is not None
+            can_use_fla_checkpoints = self._uses_fla_gdn_checkpoints
             if self._ascend_gdn_checkpoints:
                 assert prefill_state_indices is not None
                 if spec_sequence_masks_cpu is None:
@@ -1301,9 +1302,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
-                    if self._uses_fla_gdn_checkpoints and any(checkpoint.offsets):
+                    if can_use_fla_checkpoints:
                         starts = prefill_query_start_loc_cpu.tolist()
-                        if has_aligned_fla_checkpoints(checkpoint.offsets, starts):
+                        can_use_fla_checkpoints = has_aligned_fla_checkpoints(checkpoint.offsets, starts)
+                        if can_use_fla_checkpoints and checkpoint.offsets is not None and any(checkpoint.offsets):
                             fla_checkpoint_rows = torch.tensor(
                                 compute_fla_checkpoint_rows(checkpoint.offsets, starts),
                                 dtype=torch.int32,
@@ -1316,7 +1318,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     query_start_loc.device,
                     build_device_metadata=(
                         self.build_device_chunk_metadata
-                        or (self._ascend_gdn_checkpoints and not self._uses_fla_gdn_checkpoints)
+                        or (self._ascend_gdn_checkpoints and not can_use_fla_checkpoints)
                     ),
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.

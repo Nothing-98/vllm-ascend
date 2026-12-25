@@ -87,7 +87,9 @@ def supports_fla_gdn_checkpoints() -> bool:
     return _get_fla_gdn_prefill_op() is not None
 
 
-def has_aligned_fla_checkpoints(offsets: Sequence[int], starts: Sequence[int]) -> bool:
+def has_aligned_fla_checkpoints(offsets: Sequence[int] | None, starts: Sequence[int]) -> bool:
+    if offsets is None:
+        return False
     return all(
         off == 0 or (off % GDN_CHECKPOINT_ALIGNMENT == 0 and off < int(starts[row + 1]) - int(starts[row]))
         for row, off in enumerate(offsets)
@@ -121,7 +123,7 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     if use_fla:
         from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
 
-        need_ckpt = checkpoint is not None and any(checkpoint.offsets)
+        need_ckpt = checkpoint is not None and checkpoint.offsets is not None and any(checkpoint.offsets)
         fla_res = DeviceOperator.fla_gdn_prefill(
             q=q,
             k=k,

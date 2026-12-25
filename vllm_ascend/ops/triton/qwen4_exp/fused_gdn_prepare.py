@@ -204,8 +204,8 @@ def _fused_gdn_prepare_gating_kernel(
     dt_bias_ptr,
     tokens,
     total_tasks,
-    packed_s0,
-    ba_s0,
+    PACKED_S0: tl.constexpr,
+    BA_S0: tl.constexpr,
     WIDTH: tl.constexpr,
     HEADS: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -229,11 +229,11 @@ def _fused_gdn_prepare_gating_kernel(
         f_offs = fb * BLOCK_FEATURES + tl.arange(0, BLOCK_FEATURES)
         f_mask = f_offs < WIDTH
         mask = t_mask[:, None] & f_mask[None, :]
-        vals = tl.load(packed_ptr + t_offs[:, None] * packed_s0 + f_offs[None, :], mask=mask)
+        vals = tl.load(packed_ptr + t_offs[:, None] * PACKED_S0 + f_offs[None, :], mask=mask)
         tl.store(qkv_ptr + t_offs[:, None] * WIDTH + f_offs[None, :], vals, mask=mask)
         if fb == 0:
             ba_mask = t_mask[:, None] & h_mask[None, :]
-            ba_base = ba_ptr + t_offs[:, None] * ba_s0
+            ba_base = ba_ptr + t_offs[:, None] * BA_S0
             b_val = tl.load(ba_base + h_offs[None, :], mask=ba_mask, other=0.0).to(tl.float32)
             a_val = tl.load(ba_base + HEADS + h_offs[None, :], mask=ba_mask, other=0.0).to(tl.float32)
             x = a_val + dt_bias_val[None, :]

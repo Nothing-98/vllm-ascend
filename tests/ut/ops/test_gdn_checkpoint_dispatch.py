@@ -210,6 +210,7 @@ def test_compute_fla_checkpoint_rows_varlen_and_alignment():
     assert gdn_checkpoint.has_aligned_fla_checkpoints((64, 128), starts) is True
     assert gdn_checkpoint.compute_fla_checkpoint_rows((64, 128), starts) == [1, 5]
     assert gdn_checkpoint.compute_fla_checkpoint_rows((0, 64), starts) == [0, 4]
+    assert gdn_checkpoint.has_aligned_fla_checkpoints(None, starts) is False
     assert gdn_checkpoint.has_aligned_fla_checkpoints((32, 128), starts) is False
     assert gdn_checkpoint.has_aligned_fla_checkpoints((192, 0), starts) is False
 
