@@ -345,6 +345,12 @@ def gdn_recoverssm_commit(
             null_block_id=NULL_BLOCK_ID,
         )
     # 3. Compose accepted records backwards, then merge the checkpoint.
+    from vllm_ascend.models.qwen4_exp.mega_kernels import try_gdn_commit_v2
+    if try_gdn_commit_v2(
+        context, state_indices, plan.commit_lens, plan.final_state_indices,
+        align_mode=align_mode, null_block_id=NULL_BLOCK_ID,
+    ):
+        return
     _triton_commit(
         reference.checkpoint,
         reference.replay,

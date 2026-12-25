@@ -129,6 +129,7 @@ def _make_draft_vllm_config(
     # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
     # graph capture cannot retain an undersized cache.
     _align_qwen4_exp_mtp_position_cache(vllm_config)
+    _orig_cache_config = vllm_config.cache_config  # S28_RESTORE_SHARED_CACHE_CONFIG
     if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
         vllm_config.cache_config, "use_kda_recoverssm", False
     ):
@@ -156,6 +157,7 @@ def _make_draft_vllm_config(
             mtp_start_layer_idx,
             num_mtp_layers,
         )
+    draft_vllm_config.cache_config = _orig_cache_config  # S28_RESTORE_SHARED_CACHE_CONFIG
     _remap_modelslim_mtp_layer_ids(
         draft_vllm_config.quant_config,
         mtp_start_layer_idx,

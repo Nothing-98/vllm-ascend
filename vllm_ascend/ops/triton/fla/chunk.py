@@ -90,6 +90,11 @@ def chunk_gated_delta_rule_fwd(
         chunk_indices=chunk_indices_chunk64,
     )
 
+    if checkpoint_output is None and not use_triton_recurrence and get_pcp_group().world_size == 1:
+        from vllm_ascend.models.qwen4_exp.mega_kernels import try_gdn_prefill_v5
+        _mega_res = try_gdn_prefill_v5(q, k, w, u, g_transpose, initial_state, cu_seqlens, scale)
+        if _mega_res is not None:
+            return g, _mega_res[0], None, _mega_res[1], w, None, None
     k_ascendc = k.to(torch.bfloat16).transpose(1, 2).contiguous()
     q_ascendc = q.to(torch.bfloat16).transpose(1, 2).contiguous()
 
