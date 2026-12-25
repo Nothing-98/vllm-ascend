@@ -2286,8 +2286,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             torch.ops.vllm.ascend_qsa_shared_dynamic_quant(hidden_states, positions, output, gate, layer_name)
         else:
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
+        from .mega_kernels import is_qsa_gate_fused_enabled
         flat_output = output.view(rows, -1)
-        if use_qsa_hotpath():
+        if is_qsa_gate_fused_enabled():
+            gated = flat_output
+        elif use_qsa_hotpath():
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
@@ -2844,6 +2847,29 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
 
 def _qsa_shared_dynamic_quant_with_output(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    from .mega_kernels import is_qsa_gate_fused_enabled, pop_qsa_gate_done, set_qsa_gate_ctx
+    fuse_gate = is_qsa_gate_fused_enabled()
+    if fuse_gate:
+        set_qsa_gate_ctx(gate)
+    try:
+        _qsa_shared_dynamic_quant_with_output_impl(hidden_states, positions, output, gate, layer_name)
+    finally:
+        gate_done = pop_qsa_gate_done() if fuse_gate else True
+    if fuse_gate and not gate_done:
+        rows = hidden_states.shape[0]
+        if use_qsa_hotpath():
+            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output.view(rows, -1), gate.view(rows, -1), rows)
+        else:
+            output.view(rows, -1).mul_(torch.sigmoid(gate.view(rows, -1)))
+
+
+def _qsa_shared_dynamic_quant_with_output_impl(
     hidden_states: torch.Tensor,
     positions: torch.Tensor,
     output: torch.Tensor,

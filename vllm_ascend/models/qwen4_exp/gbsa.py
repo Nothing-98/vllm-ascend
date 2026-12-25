@@ -329,6 +329,14 @@ def qsa_int8_c8_attention(
         cu_q = None
         max_q = 1
 
+    from vllm_ascend.models.qwen4_exp.mega_kernels import try_qsa_c8_union
+    if try_qsa_c8_union(
+        query, key_cache, value_cache, compact_indices, block_table,
+        token_to_req, logical_positions, seq_lens, output, v_scale, key_scales,
+        max_q=max_q, grouped_prefill=grouped_prefill, prefill_kv_length=prefill_kv_length,
+        reuse_selection=reuse_selection,
+    ):
+        return output
     return qsa_gbsa_attention(
         query,
         key_cache,

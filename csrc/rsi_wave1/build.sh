@@ -38,3 +38,11 @@ bind_ext gdn_commit_ext gdn_mega_commit_bind -lgdn_commit
 B="$ROOT/gdn_v5"
 kernel dav-c220 gdn_mega_chunk_wy_v5 gdn_v5
 bind_ext gdn_v5_ext gdn_mega_bind_v5 -lgdn_v5
+B="$ROOT/qsa_v12"
+kernel dav-c220-vec qsa_mega_prep_v12 qsa_prep
+kernel dav-c220 qsa_mega_attn_v9 qsa_attn -DENABLE_L1_DBUF=1 -DENABLE_FAST_MASK=1
+kernel dav-c220 store_qsa_c8_kv_rows_nz qsa_kvwrite
+bind_ext qsa_c8_union_ext qsa_mega_bind_v1 -lqsa_prep -lqsa_attn -lqsa_kvwrite
+B="$ROOT/qli_prep"
+kernel dav-c220-vec qsa_qli_prep_mega qli_prep
+bind_ext qli_prep_ext qsa_qli_prep_bind -lqli_prep

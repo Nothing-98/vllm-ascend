@@ -1,0 +1,7 @@
+pr: 9
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B on Ascend A3 can use fused HyperConnection, ReplaySSM and
+      sparse attention kernels with W4A8C8 and MTP3. For the measured 1P1D
+      configuration, set VLLM_ASCEND_MEGA_GDN_PREFILL=0 to keep native prefill.

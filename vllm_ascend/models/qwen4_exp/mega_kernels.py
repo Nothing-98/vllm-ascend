@@ -36,6 +36,18 @@ def is_gdn_commit_async() -> bool:
     return _env_flag("VLLM_ASCEND_MEGA_GDN_COMMIT_ASYNC", "1")
 
 
+def is_qsa_mega_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_QSA", "1")
+
+
+def is_qsa_gate_fused_enabled() -> bool:
+    return is_qsa_mega_enabled() and _env_flag("VLLM_ASCEND_MEGA_QSA_FUSE_GATE", "1")
+
+
+def is_qli_prep_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_QLI_PREP", "1")
+
+
 _EXT_CACHE: dict[str, Any] = {}
 _EXT_LOCK = threading.Lock()
 
@@ -80,9 +92,23 @@ def pop_gdn_prefill_norm_done() -> bool:
     return done
 
 
+def set_qsa_gate_ctx(gate: torch.Tensor | None) -> None:
+    _TLS.qsa_gate = gate
+    _TLS.qsa_gate_done = False
+
+
+def pop_qsa_gate_done() -> bool:
+    done = bool(getattr(_TLS, "qsa_gate_done", False))
+    _TLS.qsa_gate = None
+    _TLS.qsa_gate_done = False
+    return done
+
+
 # Per-device reusable static workspaces (ACLGraph capture safe: zero dynamic alloc!)
 _WS_GDN_V5: dict[int, tuple[torch.Tensor, ...]] = {}
 _WS_GDN_VERIFY: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_WS_QSA_DEC: dict[int, dict[str, torch.Tensor]] = {}
+_WS_QSA_PRE: dict[int, dict[str, torch.Tensor]] = {}
 _COMMIT_STREAMS: dict[int, tuple[torch.npu.Stream, torch.npu.Event, torch.npu.Event]] = {}
 _COMMIT_PENDING: dict[int, bool] = {}
 _ARANGE_CACHE: dict[int, torch.Tensor] = {}
@@ -158,6 +184,44 @@ def _get_ws_gdn_verify(device: torch.device) -> tuple[torch.Tensor, torch.Tensor
     return ws
 
 
+def _alloc_qsa_ws(device: torch.device, max_groups: int, max_m: int, max_u: int, max_sk: int) -> dict[str, torch.Tensor]:
+    H_KV, D = 2, 256
+    max_tiles = (max_u + 31) // 32
+    max_pieces = max_u + max_tiles * 4
+    return {
+        "max_groups": max_groups,
+        "max_m": max_m,
+        "max_u": max_u,
+        "max_sk": max_sk,
+        "q_int8": torch.empty((max_groups, H_KV, max_m, D), dtype=torch.int8, device=device),
+        "q_scale": torch.empty((max_groups, H_KV, max_m), dtype=torch.float32, device=device),
+        "union_meta": torch.empty((max_groups, 16), dtype=torch.int32, device=device),
+        "piece_info": torch.empty((max_groups, max_pieces), dtype=torch.int64, device=device),
+        "tile_piece_range": torch.empty((max_groups, max_tiles, 2), dtype=torch.int32, device=device),
+        "union_k_scale": torch.empty((max_groups, H_KV, max_u * 4), dtype=torch.float32, device=device),
+        "union_blk_mask": torch.empty((max_groups, max_u), dtype=torch.uint8, device=device),
+        "union_blk_id": torch.empty((max_groups, max_u), dtype=torch.int32, device=device),
+        "ws_s": torch.empty((24, 2, 64, 128), dtype=torch.int32, device=device),
+        "ws_p": torch.empty((24, 2, 64, 128), dtype=torch.int8, device=device),
+        "ws_o": torch.empty((24, 2, 64, 256), dtype=torch.int32, device=device),
+        "partial_o": torch.empty((max_groups, H_KV, max_sk, max_m, D), dtype=torch.float32, device=device),
+        "partial_lse": torch.empty((max_groups, H_KV, max_sk, max_m, 2), dtype=torch.float32, device=device),
+    }
+
+
+def _get_ws_qsa_decode(device: torch.device) -> dict[str, torch.Tensor] | None:
+    idx = _dev_idx(device)
+    ws = _WS_QSA_DEC.get(idx)
+    if ws is None:
+        if _is_capturing():
+            logger.warning_once("Mega-kernel _WS_QSA_DEC miss during ACLGraph capture; refusing graph alloc")
+            return None
+        # Covers B<=128 (Draft G=1) and B<=64 (Verify G=4, M_pad=32) with SplitK<=3
+        ws = _alloc_qsa_ws(device, max_groups=128, max_m=32, max_u=2048, max_sk=3)
+        _WS_QSA_DEC[idx] = ws
+    return ws
+
+
 def preallocate_mega_state(device: torch.device) -> None:
     """Eagerly allocate all ACLGraph-shared static workspaces and constants BEFORE graph capture."""
     if device.type != "npu" or _is_capturing():
@@ -169,6 +233,9 @@ def preallocate_mega_state(device: torch.device) -> None:
         _load_ext("gdn_verify", "gdn_verify_ext")
     if is_gdn_commit_enabled():
         _load_ext("gdn_commit", "gdn_commit_ext")
+    if is_qsa_mega_enabled():
+        _get_ws_qsa_decode(device)
+        _load_ext("qsa_v12", "qsa_c8_union_ext")
     logger.info_once("Pre-allocated Mega-Kernel eager global workspaces on %s (outside ACLGraph)", device)
 
 
@@ -191,6 +258,16 @@ def prepare_gdn_mega_layer(layer: Any) -> None:
             and str(getattr(norm, "activation", "silu")).lower() in ("silu", "swish")
         )
     logger.info_once("Prepared eager Mega-GDN layer weight caches (fusable_norm=%s)", getattr(layer, "_mega_norm_fusable", None))
+
+
+def _get_ws_qsa_prefill(device: torch.device) -> dict[str, torch.Tensor]:
+    idx = _dev_idx(device)
+    ws = _WS_QSA_PRE.get(idx)
+    if ws is None:
+        # Covers T<=8192 (G=8 -> 1024 groups, M_pad=64, max_u=2560, sk=1)
+        ws = _alloc_qsa_ws(device, max_groups=1024, max_m=64, max_u=2560, max_sk=1)
+        _WS_QSA_PRE[idx] = ws
+    return ws
 
 
 def _get_commit_stream(device: torch.device) -> tuple[torch.npu.Stream, torch.npu.Event, torch.npu.Event]:
@@ -459,5 +536,154 @@ def try_gdn_commit_v2(
     logger.info_once(
         "WP-N1 Mega-GDN-Commit V2 ACTIVE (NL=%d, B=%d, H_v=%d, async=%s)",
         int(s_ptrs.numel()), B, H_v, is_gdn_commit_async(),
+    )
+    return True
+
+
+# ---------------- 4. WP-N2 QLI: AscendC Pure-AIV prepare_qli_query ----------------
+def try_qli_prep(
+    query: torch.Tensor,
+    padded_codes: torch.Tensor,
+    padded_scales: torch.Tensor,
+    weights: torch.Tensor,
+    quant_max: float,
+    scale_min: float,
+) -> bool:
+    if not is_qli_prep_enabled():
+        return False
+    if query.device.type != "npu" or query.dtype != torch.bfloat16:
+        return False
+    if query.ndim != 3 or query.shape[2] != 64 or query.shape[1] != padded_codes.shape[1]:
+        return False
+    ext = _load_ext("qli_prep", "qli_prep_ext")
+    if ext is None:
+        return False
+    ext.run_qsa_qli_prep(query.contiguous(), padded_codes, padded_scales, weights, float(quant_max), float(scale_min))
+    logger.info_once("WP-N2 AscendC QLI Prep ACTIVE (T=%d, H=%d, D=64)", query.shape[0], query.shape[1])
+    return True
+
+
+# ---------------- 5. WP-N2 QSA: Mega-QSA-SparseCore V12 (+ Fused SigmoidMul) ----------------
+def try_qsa_c8_union(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    compact_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    logical_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+    v_scale: torch.Tensor,
+    key_scales: torch.Tensor,
+    *,
+    max_q: int,
+    grouped_prefill: bool,
+    prefill_kv_length: int | None,
+    reuse_selection: bool = False,
+) -> bool:
+    if not is_qsa_mega_enabled() or reuse_selection:
+        return False
+    if query.device.type != "npu" or query.dtype != torch.bfloat16:
+        return False
+    # Must be HND [pages, H_KV=2, 128, 256] INT8 with H_Q=16, topk=515
+    if key_cache.ndim != 4 or key_cache.shape[1] != 2 or key_cache.shape[2] != 128 or key_cache.shape[3] != 256:
+        return False
+    if query.shape[1] != 16 or query.shape[2] != 256 or compact_indices.shape[1] != 515:
+        return False
+    T = int(query.shape[0])
+    if T <= 0:
+        return False
+
+    ext = _load_ext("qsa_v12", "qsa_c8_union_ext")
+    if ext is None:
+        return False
+
+    dev = query.device
+    if grouped_prefill:
+        # Per E70/S28: enable QSA V12 on P16K (<=24K); keep P128K on C8 Standard zero-regression!
+        if prefill_kv_length is None or prefill_kv_length > 24576 or T > 8192 or T < 64:
+            return False
+        G = 8
+        B = (T + G - 1) // G
+        ws = _get_ws_qsa_prefill(dev)
+        if B > ws["max_groups"]:
+            return False
+        if T == B * G:
+            grp_toks = _get_arange(dev, T).view(B, G)
+        else:
+            grp_toks = torch.full((B * G,), -1, dtype=torch.int32, device=dev)
+            grp_toks[:T].copy_(_get_arange(dev, T))
+            grp_toks = grp_toks.view(B, G)
+        M_pad = 64
+        sk = 1
+    else:
+        # Decode Verify (G=4) & MTP Draft (G=1)
+        ws = _get_ws_qsa_decode(dev)
+        if ws is None:
+            return False
+        ar = _get_arange(dev, T)
+        if ar is None:
+            return False
+        if max_q == 1 and T <= ws["max_groups"]:
+            G = 1
+            B = T
+            M_pad = 16
+            sk = 1
+            grp_toks = ar.view(B, 1)
+        elif max_q == 4 and (T % 4 == 0) and (T // 4) <= 64 and int(seq_lens.shape[0]) >= (T // 4):
+            G = 4
+            B = T // 4
+            M_pad = 32
+            sk = 3 if B <= 20 else 1
+            grp_toks = ar.view(B, 4)
+        else:
+            return False
+
+    ks = key_scales.squeeze(-1) if (key_scales.ndim == 4 and key_scales.shape[-1] == 1) else key_scales
+    t2r = token_to_req if token_to_req.dtype == torch.int32 else token_to_req.to(torch.int32)
+    lpos = logical_positions if logical_positions.dtype == torch.int32 else logical_positions.to(torch.int32)
+    slens = seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
+    bt = block_table[: slens.shape[0]]
+    bt_i = bt if bt.dtype == torch.int32 else bt.to(torch.int32)
+    ci_i = compact_indices if compact_indices.dtype == torch.int32 else compact_indices.to(torch.int32)
+
+    q_int8 = ws["q_int8"][:B, :, :M_pad, :]
+    q_scale = ws["q_scale"][:B, :, :M_pad]
+    umeta = ws["union_meta"][:B]
+    pinfo = ws["piece_info"][:B]
+    trange = ws["tile_piece_range"][:B]
+    uks = ws["union_k_scale"][:B]
+    ubm = ws["union_blk_mask"][:B]
+    ubi = ws["union_blk_id"][:B]
+    po = ws["partial_o"][:B, :, :sk, :M_pad, :]
+    pl = ws["partial_lse"][:B, :, :sk, :M_pad, :]
+
+    gate_in = getattr(_TLS, "qsa_gate", None)
+    if is_qsa_gate_fused_enabled() and gate_in is not None and gate_in.shape[0] >= T:
+        gate_arg = gate_in[:T].contiguous()
+        fused_gate = True
+    else:
+        gate_arg = _get_empty_bf16(dev)
+        fused_gate = False
+
+    ext.run_prepare(
+        query.contiguous(), ci_i.contiguous(), bt_i.contiguous(), t2r.contiguous(),
+        lpos.contiguous(), slens.contiguous(), ks, grp_toks,
+        q_int8, q_scale, umeta, pinfo, trange, uks, ubm, ubi,
+        1, 1.0 / math.sqrt(256.0), int(ks.stride(0)), int(ks.stride(1)),
+    )
+    ext.run_attn_v2(
+        q_int8, q_scale, key_cache, value_cache, ks, v_scale.contiguous(),
+        grp_toks, umeta, pinfo, trange, ubm, ubi,
+        ws["ws_s"], ws["ws_p"], ws["ws_o"], output, po, pl, gate_arg,
+        int(key_cache.stride(0)), int(key_cache.stride(1)),
+        int(ks.stride(0)), int(ks.stride(1)), 0, int(sk),
+    )
+    if fused_gate:
+        _TLS.qsa_gate_done = True
+    logger.info_once(
+        "WP-N2 Mega-QSA-SparseCore V12 ACTIVE (T=%d, B=%d, G=%d, sk=%d, prefill=%s, fused_gate=%s)",
+        T, B, G, sk, grouped_prefill, fused_gate,
     )
     return True
