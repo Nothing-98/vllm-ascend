@@ -128,6 +128,7 @@ _PACKED_GDN_PREPARE_KERNEL = PackedGdnPrepareKernel()
 
 def register_packed_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor) -> None:
     _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor)
+    _PACKED_GDN_PREPARE_GATING_KERNEL.register_warmup(descriptor)
 
 
 def fused_gdn_prepare(
@@ -190,3 +191,154 @@ def fused_gdn_prepare(
 
     z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core_attn_out
+
+
+@triton.jit(do_not_specialize=["tokens", "total_tasks"])
+def _fused_gdn_prepare_gating_kernel(
+    qkv_ptr,
+    g_ptr,
+    beta_ptr,
+    packed_ptr,
+    ba_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    tokens,
+    total_tasks,
+    PACKED_S0: tl.constexpr,
+    BA_S0: tl.constexpr,
+    WIDTH: tl.constexpr,
+    HEADS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    FEATURE_BLOCKS: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_FEATURES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    h_offs = tl.arange(0, BLOCK_H)
+    h_mask = h_offs < HEADS
+    a_log_val = tl.load(a_log_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+    neg_exp_a_log = -tl.exp(a_log_val)
+    dt_bias_val = tl.load(dt_bias_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+
+    for task_id in range(pid, total_tasks, num_progs):
+        tb = task_id // FEATURE_BLOCKS
+        fb = task_id % FEATURE_BLOCKS
+        t_offs = tb.to(tl.int64) * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+        t_mask = t_offs < tokens
+        f_offs = fb * BLOCK_FEATURES + tl.arange(0, BLOCK_FEATURES)
+        f_mask = f_offs < WIDTH
+        mask = t_mask[:, None] & f_mask[None, :]
+        vals = tl.load(packed_ptr + t_offs[:, None] * PACKED_S0 + f_offs[None, :], mask=mask)
+        tl.store(qkv_ptr + t_offs[:, None] * WIDTH + f_offs[None, :], vals, mask=mask)
+        if fb == 0:
+            ba_mask = t_mask[:, None] & h_mask[None, :]
+            ba_base = ba_ptr + t_offs[:, None] * BA_S0
+            b_val = tl.load(ba_base + h_offs[None, :], mask=ba_mask, other=0.0).to(tl.float32)
+            a_val = tl.load(ba_base + HEADS + h_offs[None, :], mask=ba_mask, other=0.0).to(tl.float32)
+            x = a_val + dt_bias_val[None, :]
+            sp = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+            g_val = neg_exp_a_log[None, :] * sp
+            beta_val = tl.sigmoid(b_val)
+            out_off = t_offs[:, None] * HEADS + h_offs[None, :]
+            tl.store(g_ptr + out_off, g_val, mask=ba_mask)
+            tl.store(beta_ptr + out_off, beta_val.to(beta_ptr.dtype.element_ty), mask=ba_mask)
+
+
+class PackedGdnPrepareGatingKernel(AscendTritonJitKernel["PackedGdnPrepareGatingKernel.CompileKey"]):
+    kernel = _fused_gdn_prepare_gating_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        width: int
+        heads: int
+        dim: int
+        dtype: torch.dtype
+        ba_dtype: torch.dtype
+
+    def get_warmup_keys(
+        self, descriptor: GdnPrepareWarmupDescriptor
+    ) -> list["PackedGdnPrepareGatingKernel.CompileKey"]:
+        if min(descriptor.width, descriptor.heads, descriptor.dim, descriptor.max_tokens) <= 0:
+            return []
+        return [
+            self.CompileKey(descriptor.width, descriptor.heads, descriptor.dim, descriptor.dtype, descriptor.ba_dtype)
+        ]
+
+    def warmup_inputs(self, key: "PackedGdnPrepareGatingKernel.CompileKey") -> dict[str, TritonWarmupTensor]:
+        tokens = 1
+        return dict(
+            qkv=TritonWarmupTensor(key.dtype, shape=(tokens, key.width)),
+            g=TritonWarmupTensor(torch.float32, shape=(1, tokens, key.heads)),
+            beta=TritonWarmupTensor(key.ba_dtype, shape=(1, tokens, key.heads)),
+            packed=TritonWarmupTensor(key.dtype, shape=(tokens, key.width + key.heads * key.dim)),
+            ba=TritonWarmupTensor(key.ba_dtype, shape=(tokens, 2 * key.heads)),
+            a_log=TritonWarmupTensor(torch.float32, shape=(key.heads,)),
+            dt_bias=TritonWarmupTensor(torch.float32, shape=(key.heads,)),
+        )
+
+    def __call__(self, qkv, g, beta, packed, ba, a_log, dt_bias) -> None:
+        tokens, width = qkv.shape
+        heads = g.shape[-1]
+        block_tokens, block_features = 16, 1024
+        block_h = triton.next_power_of_2(heads)
+        feature_blocks = triton.cdiv(width, block_features)
+        total_tasks = triton.cdiv(tokens, block_tokens) * feature_blocks
+        init_device_properties_triton()
+        grid = (min(get_vectorcore_num(), total_tasks),)
+        args = (
+            tokens,
+            total_tasks,
+            packed.stride(0),
+            ba.stride(0),
+            width,
+            heads,
+            block_h,
+            feature_blocks,
+            block_tokens,
+            block_features,
+        )
+        if self._warming:
+            self.kernel.warmup(qkv, g, beta, packed, ba, a_log, dt_bias, *args, grid=grid)
+        else:
+            self.kernel[grid](qkv, g, beta, packed, ba, a_log, dt_bias, *args)
+
+
+_PACKED_GDN_PREPARE_GATING_KERNEL = PackedGdnPrepareGatingKernel()
+
+
+def fused_gdn_prepare_and_gating(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    qkv_width: int,
+    num_v_heads: int,
+    head_v_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-kernel fused QKV unpack + GDN gating (skips redundant core_attn_out zero-fill for pure prefill)."""
+    if mixed_qkvz.ndim != 2 or mixed_ba.ndim != 2:
+        raise ValueError("GDN projections must be rank-2 tensors")
+    if mixed_qkvz.shape[0] != mixed_ba.shape[0]:
+        raise ValueError("QKVZ and BA projections must have the same token count")
+    if mixed_qkvz.device != mixed_ba.device:
+        raise ValueError("QKVZ and BA projections must be on the same device")
+    if mixed_qkvz.stride(-1) != 1 or mixed_ba.stride(-1) != 1:
+        raise ValueError("QKVZ and BA projection feature dimensions must be contiguous")
+    if mixed_ba.shape[1] != 2 * num_v_heads:
+        raise ValueError("BA projection width must be twice the local V-head count")
+    if mixed_qkvz.shape[1] != qkv_width + num_v_heads * head_v_dim:
+        raise ValueError("QKVZ projection width is inconsistent with the GDN dimensions")
+    if a_log.numel() != num_v_heads or dt_bias.numel() != num_v_heads:
+        raise ValueError("A_log and dt_bias must match the local V-head count")
+    if a_log.stride(-1) != 1 or dt_bias.stride(-1) != 1:
+        raise ValueError("A_log and dt_bias must be contiguous")
+
+    num_tokens = mixed_qkvz.shape[0]
+    mixed_qkv = torch.empty((num_tokens, qkv_width), dtype=mixed_qkvz.dtype, device=mixed_qkvz.device)
+    g = torch.empty((1, num_tokens, num_v_heads), dtype=torch.float32, device=mixed_qkvz.device)
+    beta = torch.empty((1, num_tokens, num_v_heads), dtype=mixed_ba.dtype, device=mixed_qkvz.device)
+    if num_tokens > 0:
+        _PACKED_GDN_PREPARE_GATING_KERNEL(mixed_qkv, g, beta, mixed_qkvz, mixed_ba, a_log, dt_bias)
+    z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
+    return mixed_qkv, z, g, beta

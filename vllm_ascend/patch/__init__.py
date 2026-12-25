@@ -324,6 +324,30 @@
 #    Future Plan:
 #       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
+#   2. `vllm.v1.kv_cache_interface.is_mamba_prefill_checkpoint_valid`,
+#      `vllm.v1.core.single_type_kv_cache_manager.MambaManager._select_prefill_checkpoint`,
+#      `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
+#    Why:
+#       Upstream vLLM restricts internal Mamba/GDN prefill checkpoints to the
+#       final chunk (`end >= prefill_end`) and requires `query_start % block_size == 0`,
+#       forcing intermediate chunks under `max_num_batched_tokens=4096` and
+#       `block_size=640` to be clipped to `3840` (turning an 8000-token prompt
+#       from 2 steps into 3 steps).
+#    How:
+#       When `gdn_internal_prefill_checkpoints` is enabled (or overridden via
+#       `VLLM_ASCEND_GDN_FULL_CHUNK_CKPT`), rebind `is_mamba_prefill_checkpoint_valid`
+#       across all three modules to check `(checkpoint_position - query_start) % alignment == 0`,
+#       forward `retention_interval=None` in `_select_prefill_checkpoint` for
+#       intermediate chunks (`query_end < prefill_end`), and allow intermediate
+#       chunks in `_mamba_block_aligned_split` to advance up to the 64-aligned
+#       budget while exporting the block-aligned internal checkpoint.
+#    Related PR (if no, explain why):
+#       Pending upstream vLLM contribution for intermediate-chunk Mamba prefill
+#       checkpoints; kept in vllm-ascend platform patch first to avoid vLLM fork drift.
+#    Future Plan:
+#       Remove this patch once upstream vLLM supports intermediate-chunk internal
+#       Mamba prefill checkpoints natively.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
@@ -581,6 +605,22 @@
 #   3. MambaSpecDecodeGPUContext.compute_aligned_state_indices
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
+#
+#   4. `vllm.model_executor.layers.mamba.checkpoint.MambaPrefillCheckpointExporter.export`
+#    Why:
+#       Upstream `store_cache_checkpoints_kernel` uses `BLOCK_SIZE=512` scalar
+#       element indexing, spending ~3.46 ms/step across 30 GDN layers + PLE conv
+#       on Atlas A3.
+#    How:
+#       Wrap `export` to route contiguous-width (`1024/2048/4096/8192`) NPU
+#       exports without `token_indices` to the vectorized UB-tiled Ascend Triton
+#       kernels in `vllm_ascend/ops/triton/mamba/checkpoint_export.py` (`BLOCK_W<=2048`,
+#       `BLOCK_REC=8192`), falling back to upstream `export` for all other cases.
+#    Related PR (if no, explain why):
+#       Ascend-specific UB tiling and vectorization; upstream kernel targets CUDA.
+#    Future Plan:
+#       Remove once upstream exposes a pluggable backend hook on
+#       `MambaPrefillCheckpointExporter` or adopts backend-aware tiling.
 #
 # ** 12. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

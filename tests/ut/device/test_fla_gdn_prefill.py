@@ -325,6 +325,27 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         torch.testing.assert_close(final, expected_state)
         torch.testing.assert_close(state, original_state)
 
+    def test_return_intermediate_states_returns_h_buffer(self):
+        """return_intermediate_states=True forwards flag and returns fwd_res[5]."""
+        from vllm_ascend.device.device_op import BaseDeviceAdaptor
+
+        q, k, v, g, beta = make_inputs()
+        state = make_state()
+        h_buf = torch.randn(1, 2, HV, HEAD_DIM, HEAD_DIM, dtype=torch.bfloat16)
+        calls = []
+
+        def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
+            calls.append(kwargs)
+            return torch.zeros_like(q_in), torch.ones_like(state), None, None, None, h_buf
+
+        output, final, h_out = BaseDeviceAdaptor.fla_gdn_prefill(
+            q, k, v, g, beta, state, 0.125, make_meta(), fused_fwd, return_intermediate_states=True
+        )
+        self.assertTrue(calls[0]["return_intermediate_states"])
+        self.assertEqual(output.shape, q.shape)
+        self.assertEqual(final.shape, state.shape)
+        self.assertIs(h_out, h_buf)
+
 
 if __name__ == "__main__":
     main(verbosity=2)

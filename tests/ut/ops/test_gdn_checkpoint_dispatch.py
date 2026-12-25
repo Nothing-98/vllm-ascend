@@ -200,3 +200,28 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+def test_compute_fla_checkpoint_rows_varlen_and_alignment():
+    """Verify varlen chunk-row mapping and alignment check for single-pass FLA checkpoints."""
+    starts = (0, 151, 351)
+    # seq0 len=151 -> ceil(151/64)=3 chunks; offset=64 -> row 1.
+    # seq1 starts at chunk 3; offset=128 -> row 3 + 2 = 5.
+    assert gdn_checkpoint.has_aligned_fla_checkpoints((64, 128), starts) is True
+    assert gdn_checkpoint.compute_fla_checkpoint_rows((64, 128), starts) == [1, 5]
+    assert gdn_checkpoint.compute_fla_checkpoint_rows((0, 64), starts) == [0, 4]
+    assert gdn_checkpoint.has_aligned_fla_checkpoints(None, starts) is False
+    assert gdn_checkpoint.has_aligned_fla_checkpoints((32, 128), starts) is False
+    assert gdn_checkpoint.has_aligned_fla_checkpoints((192, 0), starts) is False
+
+
+def test_fused_gdn_prepare_and_gating_validates_stride_contract():
+    """Public fused_gdn_prepare_and_gating validates feature contiguity at entry."""
+    from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare_and_gating
+
+    qkvz = torch.empty((4, 16), dtype=torch.bfloat16)
+    ba_non_contig = torch.empty((4, 8), dtype=torch.bfloat16)[:, ::2]
+    a_log = torch.zeros(2, dtype=torch.float32)
+    dt_bias = torch.zeros(2, dtype=torch.float32)
+    with pytest.raises(ValueError, match="contiguous"):
+        fused_gdn_prepare_and_gating(qkvz, ba_non_contig, a_log, dt_bias, qkv_width=8, num_v_heads=2, head_v_dim=4)

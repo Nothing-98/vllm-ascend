@@ -1080,7 +1080,9 @@ class BaseDeviceAdaptor:
         scale: float,
         prebuilt_meta,
         fused_fwd,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        return_intermediate_states: bool = False,
+    ):
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
@@ -1105,7 +1107,7 @@ class BaseDeviceAdaptor:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
-        output, final_state, *_ = fused_fwd(
+        fwd_res = fused_fwd(
             q,
             k,
             v,
@@ -1123,12 +1125,16 @@ class BaseDeviceAdaptor:
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
             disable_recompute=False,
+            return_intermediate_states=return_intermediate_states,
             state_v_first=True,
         )
+        output, final_state = fwd_res[0], fwd_res[1]
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
+        if return_intermediate_states:
+            return output, final_state, fwd_res[5]
         return output, final_state
 
     @staticmethod
