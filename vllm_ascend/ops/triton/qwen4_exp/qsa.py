@@ -515,6 +515,18 @@ def pack_qsa_group_indices_npu(
             num_warps=4,
         )
         return out
+    from vllm_ascend.models.qwen4_exp.mega_kernels import try_pack_qsa_indices_v14
+    if try_pack_qsa_indices_v14(
+        block_indices,
+        query_positions,
+        sequence_lengths,
+        token_to_req,
+        out,
+        block_topk,
+        compress_ratio,
+        output_width,
+    ):
+        return out
     _pack_qsa_group_indices_kernel[(block_indices.shape[0],)](
         block_indices,
         query_positions,
