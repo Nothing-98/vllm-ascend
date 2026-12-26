@@ -29,8 +29,8 @@ def step(eligible):
 def receive(o,acks=(),retired=()):
     return x.receive(s,o,attach(ModelRunnerOutput(['a','b']),acks,retired))
 o=step(['a','b']);a,b=o.s38_moves
-old_a=m.req_to_blocks['a'][52:102]
-old_b=m.req_to_blocks['b'][52:102]
+old_a=m.req_to_blocks['a'][46:102]
+old_b=m.req_to_blocks['b'][46:102]
 assert not receive(o)
 assert all(q.ref_cnt==2 for q in old_a+old_b)
 x.invalidate('b')
@@ -41,12 +41,12 @@ o=step(['b'])
 assert not receive(o,[a,b])
 assert all(q.ref_cnt==1 for q in old_b)
 o=step([])
-assert receive(o,[o.s38_moves[0]],o.s38_cancel)==50
+assert receive(o,[o.s38_moves[0]],o.s38_cancel)==56
 assert not receive(o,o.s38_moves[:1],o.s38_cancel)
 assert all(q.ref_cnt==0 for q in old_a+old_b)
-assert all(q.is_null for q in m.req_to_blocks['a'][52:102])
+assert all(q.is_null for q in m.req_to_blocks['a'][46:102])
 o=step([])
 assert not receive(o,[replace(b,seq=s.sched_step_seq)])
-assert receive(o,o.s38_moves)==50
+assert receive(o,o.s38_moves)==56
 assert not x.pins and not x.cancel and not x.pending
 print('PASS delayed ACK, cancelled request, ID reuse, stale and duplicate proof, balanced refs')
