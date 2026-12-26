@@ -46,7 +46,7 @@ class LmheadTPDraftSamplingMixin:
         previous = getattr(self, "_lmhead_pad_size", None)
         if pad_size is not None:
             self._lmhead_pad_size = pad_size
-        elif previous is None and lmhead_tp_enable() and self.method == "mtp":
+        elif previous is None and (lmhead_tp_enable() or s30head.enabled()) and self.method == "mtp":
             pad_size = self._lmhead_tp_max_num_logits()
             if self.vllm_config.parallel_config.decode_context_parallel_size == 1:
                 # Each draft step samples one hidden-state row per request,
@@ -66,7 +66,7 @@ class LmheadTPDraftSamplingMixin:
 
     def _lmhead_tp_validate_draft_sampling(self) -> None:
         """Validate LM-head TP only for workers that sample drafts."""
-        if not lmhead_tp_enable():
+        if not (lmhead_tp_enable() or s30head.enabled()):
             return
         if not self._lmhead_tp_sample_draft_supported:
             raise NotImplementedError(
@@ -82,7 +82,7 @@ class LmheadTPDraftSamplingMixin:
             )
 
     def compute_draft_logits(self, hidden_states: torch.Tensor, spec_step_idx: int) -> torch.Tensor:
-        if not lmhead_tp_enable():
+        if not (lmhead_tp_enable() or s30head.enabled()):
             return super().compute_draft_logits(hidden_states, spec_step_idx)  # type: ignore[misc]
 
         num_logits = hidden_states.shape[0]
@@ -95,3 +95,5 @@ class LmheadTPDraftSamplingMixin:
         # Keep every original row (including DFlash's multiple rows per request),
         # but remove the extra LM-head TP rows before any sampler/cache access.
         return logits[:num_logits]
+
+from vllm_ascend.models.qwen4_exp.wy import head as s30head

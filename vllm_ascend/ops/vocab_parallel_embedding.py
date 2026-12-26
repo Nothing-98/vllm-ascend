@@ -507,6 +507,8 @@ class AscendParallelLMHead(ParallelLMHead):
 
 def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
     """Report whether the shared vocabulary modules need aligned draft rows."""
+    if hasattr(lm_head, "_s30"):
+        return True
     exchange_group = getattr(embedding, "token_exchange_group", None)
     return (getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and lm_head.tp_size > 1) or (
         exchange_group is not None and exchange_group.world_size > 1
@@ -649,6 +651,10 @@ class AscendLogitsProcessor(LogitsProcessor):
     ) -> torch.Tensor:
         # A draft processor may project a local shard. Existing head-owned
         # kernels expect the full vocabulary and only run with TP=1.
+        if hasattr(lm_head, "_s30"):
+            if embedding_bias is not None or self.head_dtype not in (None, torch.bfloat16):
+                raise ValueError("S30 requires unbiased BF16 LM head")
+            return lm_head._s30.project(hidden_states, len(hidden_states), False)
         if hasattr(lm_head,"_wy_head") and embedding_bias is None:
             if self.head_dtype not in (None,torch.bfloat16):
                 raise ValueError("P01.17 requires BF16 LM head")

@@ -416,7 +416,7 @@ class NPUModelRunner(GPUModelRunner):
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
         if (
-            lmhead_tp_enable()
+            (lmhead_tp_enable() or s30head.enabled())
             and self.prompt_logprobs_worker is not None
             and (
                 self.prompt_logprobs_worker.uses_prompt_logprobs.any()
@@ -432,7 +432,7 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         state = self.execute_model_state
-        self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
+        self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and (lmhead_tp_enable() or s30head.enabled()) else None
         output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
@@ -888,7 +888,7 @@ class NPUModelRunner(GPUModelRunner):
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
-        if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
+        if dummy_run and (lmhead_tp_enable() or s30head.enabled()) and not is_profile and self.is_last_pp_rank:
             # Idle ranks join the same LMHead collective size as active ranks.
             if self.execute_model_state is None:
                 raise RuntimeError(
@@ -899,7 +899,11 @@ class NPUModelRunner(GPUModelRunner):
                 dtype=torch.int64,
                 device=self.device,
             )
-            self.model.compute_logits(self.execute_model_state.hidden_states[dummy_indices])
+            dummy_hidden = self.execute_model_state.hidden_states[dummy_indices]
+            if s30head.greedy():
+                self.speculator._s30.project(dummy_hidden, len(dummy_indices), True)
+            else:
+                self.model.compute_logits(dummy_hidden)
         self.kvpp.complete_forward()
 
         if dump_forward:
@@ -1073,7 +1077,7 @@ class NPUModelRunner(GPUModelRunner):
         """
         if getattr(self, "lora_config", None) is not None:
             return False
-        if lmhead_tp_enable():
+        if (lmhead_tp_enable() or s30head.enabled()):
             return False
         return not self._finegrained_tp_requires_graph
 
@@ -1381,11 +1385,17 @@ class NPUModelRunner(GPUModelRunner):
                 pad_size = min(pad_size, int(dp_sync.num_tokens_across_dp.max().item()))
         return pad_size
 
+    def add_requests(self, scheduler_output):
+        if s30head.enabled():
+            for req in scheduler_output.scheduled_new_reqs:
+                s30head.validate(req.sampling_params)
+        return super().add_requests(scheduler_output)
+
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
-        if not lmhead_tp_enable():
+        if not (lmhead_tp_enable() or s30head.enabled()):
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
@@ -1398,6 +1408,9 @@ class NPUModelRunner(GPUModelRunner):
             capacity,
             "max_num_reqs * decode_query_len",
         )
+        if s30head.greedy():
+            ids = self.speculator._s30.project(hidden_states.index_select(0, sample_indices), capacity, True, self.speculator._s30.mask)
+            return s30head.verify(self, ids[:num_logits], input_batch, grammar_output)
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
         if self.masked_token_ids is not None:
@@ -1939,3 +1952,5 @@ def early_num_computed_tokens_copy(model_runner):
     # Non-last PP stages receive rejections without owning a speculator.
     if issue_copy:
         model_runner._copy_num_computed_tokens_to_cpu()
+
+from vllm_ascend.models.qwen4_exp.wy import head as s30head

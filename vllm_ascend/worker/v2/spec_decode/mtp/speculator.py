@@ -28,14 +28,25 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
 
     def load_model(self,target_model):
         super().load_model(target_model)
+        if s30head.enabled():
+            from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
+            from types import SimpleNamespace
+            lang = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
+            s30head.bind(self, SimpleNamespace(lm_head=get_target_lm_head(target_model, lang)))
+            return
         if __import__("os").getenv("VLLM_QWEN4_HALF_HEAD")=="1":
             from vllm_ascend.models.qwen4_exp.wy.vocab import bind
             bind(self)
 
     def sample_draft(self,hidden_states,sample_src_positions,idx_mapping,temperature,seeds,
                      draft_step,draft_logits,spec_step_idx=0,num_steps=1):
+        if hasattr(self, "_s30") and draft_logits is None and self.acceptance_estimator is None:
+            cap = getattr(self, "_lmhead_pad_size", None) or self.max_num_reqs
+            return self._s30.project(hidden_states, cap, True)
         if hasattr(self,"_wy_head") and draft_logits is None and self.acceptance_estimator is None:
             from vllm_ascend.models.qwen4_exp.wy.vocab import sample
             return sample(self,hidden_states)
         return super().sample_draft(hidden_states,sample_src_positions,idx_mapping,temperature,
                                     seeds,draft_step,draft_logits,spec_step_idx,num_steps)
+
+from vllm_ascend.models.qwen4_exp.wy import head as s30head
