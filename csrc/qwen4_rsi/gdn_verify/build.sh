@@ -3,7 +3,7 @@
 set -eo pipefail
 cd "$(dirname "$0")"
 CANN=${ASCEND_HOME_PATH:?source CANN set_env.sh first}
-ROOT=${VLLM_ASCEND_W6_BUILD_DIR:-/workspace/build_w6}
+ROOT=${VLLM_ASCEND_W7_BUILD_DIR:-/workspace/build_w7}
 [[ $ROOT == /* ]] || { echo "Use an absolute build directory" >&2; exit 2; }
 PYINC=$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
 TORCH=$(python3 -c 'import torch,os; print(os.path.dirname(torch.__file__))')

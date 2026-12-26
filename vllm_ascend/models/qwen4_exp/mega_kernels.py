@@ -41,6 +41,10 @@ def is_gdn_commit_async() -> bool:
     return _env_flag("VLLM_ASCEND_MEGA_GDN_COMMIT_ASYNC", "1")
 
 
+def is_gdn_lazy_commit_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_GDN_LAZY_COMMIT", "0")
+
+
 def is_qsa_mega_enabled() -> bool:
     return _env_flag("VLLM_ASCEND_MEGA_QSA", "1")
 
@@ -63,9 +67,16 @@ def _load_ext(subdir: str, mod_name: str) -> Any | None:
     with _EXT_LOCK:
         if mod_name in _EXT_CACHE:
             return _EXT_CACHE[mod_name]
+        _w7_root = os.environ.get("VLLM_ASCEND_W7_BUILD_DIR", "")
+        _w7_dir = os.path.join(_w7_root, subdir) if _w7_root else ""
         _w6_root = os.environ.get("VLLM_ASCEND_W6_BUILD_DIR", "")
         _w6_dir = os.path.join(_w6_root, subdir) if _w6_root else ""
-        ext_dir = _w6_dir if (_w6_dir and os.path.isdir(_w6_dir)) else os.path.join(_BUILD_ROOT, subdir)
+        if _w7_dir and os.path.isdir(_w7_dir):
+            ext_dir = _w7_dir
+        elif _w6_dir and os.path.isdir(_w6_dir):
+            ext_dir = _w6_dir
+        else:
+            ext_dir = os.path.join(_BUILD_ROOT, subdir)
         if not os.path.isdir(ext_dir):
             logger.warning_once("Mega-kernel dir missing: %s", ext_dir)
             _EXT_CACHE[mod_name] = None
@@ -404,6 +415,318 @@ def try_gdn_prefill_v5(
     return out_t.unsqueeze(0), ht_f
 
 
+
+# ---------------- Wave-7: Unified Shared-Pool Zero-Bubble Lazy Commit-in-Verify V3 Manager ----------------
+class _PoolLazyState:
+    """Shared across all GDN groups backed by the same physical kv_cache[1] block pool."""
+    __slots__ = (
+        "pending_acc", "pending_owner", "null_block_id",
+        "has_pending", "step_is_lazy",
+        "consumed_slots_list", "pending_commits_left",
+    )
+
+    def __init__(self, num_pages: int, dev: torch.device) -> None:
+        self.pending_acc = torch.zeros(num_pages, dtype=torch.int32, device=dev)
+        self.pending_owner = torch.zeros(num_pages, dtype=torch.int32, device=dev)
+        self.null_block_id = 0
+        self.has_pending = False
+        self.step_is_lazy = False
+        self.consumed_slots_list: list[torch.Tensor] = []
+        self.pending_commits_left: int = 0
+
+
+_LAZY_POOL_BY_PTR: dict[int, _PoolLazyState] = {}
+_LAZY_REQ_UID: dict[str, int] = {}
+_LAZY_NEXT_UID: int = 1
+_LAZY_PREV_LIVE_RIDS: dict[int, set[str]] = {}
+
+# 16-slot pinned host/NPU ring buffer per device -> zero sync + zero AsyncScheduling overwrite!
+_LAZY_RING_CAP = 16
+_LAZY_UID_RINGS: dict[int, tuple[list[torch.Tensor], list[torch.Tensor], int]] = {}
+
+
+def _async_copy_uids(uids_cpu: list[int], dev: torch.device) -> torch.Tensor:
+    n = len(uids_cpu)
+    didx = _dev_idx(dev)
+    entry = _LAZY_UID_RINGS.get(didx)
+    if entry is None or entry[0][0].shape[0] < n:
+        cap = max(512, n)
+        cpus = [torch.empty(cap, dtype=torch.int32, pin_memory=True) for _ in range(_LAZY_RING_CAP)]
+        npus = [torch.empty(cap, dtype=torch.int32, device=dev) for _ in range(_LAZY_RING_CAP)]
+        entry = (cpus, npus, 0)
+        _LAZY_UID_RINGS[didx] = entry
+    cpus, npus, ridx = entry
+    slot = ridx & (_LAZY_RING_CAP - 1)
+    _LAZY_UID_RINGS[didx] = (cpus, npus, ridx + 1)
+    cpu_b = cpus[slot]
+    npu_b = npus[slot]
+    for i, u in enumerate(uids_cpu):
+        cpu_b[i] = u
+    out = npu_b[:n]
+    out.copy_(cpu_b[:n], non_blocking=True)
+    return out
+
+
+def _flush_lazy_slots_owner_checked(
+    pool: _PoolLazyState,
+    ctx: Any,
+    slots_t: torch.Tensor,
+    uids_t: torch.Tensor,
+) -> None:
+    """Zero-sync owner-checked flush for ONE GDN group's active slots in a non-Verify batch."""
+    n = min(int(slots_t.numel()), int(uids_t.numel()))
+    if n <= 0:
+        return
+    s_i = slots_t[:n].to(torch.int32)
+    u_i = uids_t[:n].to(torch.int32)
+    valid = s_i > pool.null_block_id
+    safe_l = torch.where(valid, s_i, 0).long()
+    owners = pool.pending_owner.index_select(0, safe_l)
+    cur_acc = pool.pending_acc.index_select(0, safe_l)
+    keep = valid & (owners == u_i) & (cur_acc > 0)
+    flush_acc = torch.where(keep, cur_acc, 0).to(torch.int32).contiguous()
+    flush_src = torch.where(keep, s_i, pool.null_block_id).to(torch.int32).contiguous()
+    # Wipe pending_acc & pending_owner on all active slots of this group (flushed OR reallocated)
+    pool.pending_acc.index_fill_(0, safe_l, 0)
+    pool.pending_owner.index_fill_(0, safe_l, 0)
+    if pool.has_pending and ctx is not None:
+        ext = _load_ext("gdn_commit", "gdn_commit_ext")
+        if ext is not None:
+            ref = ctx.layer_caches[0]
+            tbl = ctx._state_commit_cache_address_stride_table
+            s_ptrs = tbl[0, 0].contiguous()
+            s_strides = tbl[0, 1].contiguous()
+            r_ptrs = tbl[1, 0].contiguous()
+            r_strides = tbl[1, 1].contiguous()
+            ext.run_gdn_mega_commit(
+                s_ptrs, s_strides, r_ptrs, r_strides, flush_acc, flush_src, flush_src,
+                int(ref.checkpoint.shape[1]), int(ctx.spec_query_len), int(pool.null_block_id), 48,
+            )
+
+
+def prepare_gdn_lazy_step(
+    attn_metadata: dict[str, Any],
+    attn_groups: list[list[Any]],
+    input_batch: Any,
+    static_forward_context: dict[str, Any],
+    for_capture: bool = False,
+) -> None:
+    """Zero-bubble, zero-sync, shared-pool-safe step hook BEFORE NPUGraph/forward.
+    - All GDN groups sharing one physical kv_cache[1] tensor share ONE _PoolLazyState.
+    - Steady-state pure Verify (all req_ids continuously alive since prev Verify, all pools clean):
+      ZERO H2D copies, ZERO NPU ops!
+    - Any transition step (new req joined, mixed batch, non-Verify):
+      16-slot pinned ring H2D + owner-checked stale-slot shield across ALL groups in the pool!
+    - Dummy/idle DP step: NEVER flushes any slot!
+    """
+    global _LAZY_NEXT_UID
+    if not is_gdn_lazy_commit_enabled():
+        return
+    from vllm.v1.worker.utils import groups_with_metadata_builders
+    from vllm.v1.attention.backends.recoverssm_metadata import RecoverSSMMetadata
+
+    gdn_entries: list[tuple[_PoolLazyState, Any]] = []
+    pools_seen: dict[int, _PoolLazyState] = {}
+    for group_list in attn_groups:
+        for group in groups_with_metadata_builders(group_list):
+            if not group.layer_names:
+                continue
+            first_name = group.layer_names[0]
+            meta = attn_metadata.get(first_name)
+            if not isinstance(meta, RecoverSSMMetadata):
+                continue
+            first_layer = static_forward_context.get(first_name)
+            kv = getattr(first_layer, "kv_cache", None) if first_layer is not None else None
+            if not kv or len(kv) < 3 or kv[1].device.type != "npu":
+                continue
+            dev = kv[1].device
+            ptr0 = kv[1].data_ptr()
+            pool = _LAZY_POOL_BY_PTR.get(ptr0)
+            if pool is None:
+                pool = _PoolLazyState(int(kv[1].shape[0]), dev)
+                _LAZY_POOL_BY_PTR[ptr0] = pool
+            # Register ALL layers in this group to this exact pool (handles both shared & separate pools!)
+            for ln in group.layer_names:
+                lyr = static_forward_context.get(ln)
+                lkv = getattr(lyr, "kv_cache", None) if lyr is not None else None
+                if lkv and len(lkv) >= 3:
+                    lptr = lkv[1].data_ptr()
+                    if lptr not in _LAZY_POOL_BY_PTR:
+                        _LAZY_POOL_BY_PTR[lptr] = pool
+            pools_seen[id(pool)] = pool
+            gdn_entries.append((pool, meta))
+
+    if not gdn_entries:
+        return
+
+    dev0 = gdn_entries[0][0].pending_acc.device
+    didx = _dev_idx(dev0)
+
+    if for_capture:
+        _LAZY_PREV_LIVE_RIDS[didx] = set()
+        for pool in pools_seen.values():
+            pool.pending_acc.zero_()
+            pool.pending_owner.zero_()
+            pool.consumed_slots_list.clear()
+            pool.has_pending = False
+            pool.step_is_lazy = False
+            pool.pending_commits_left = 0
+        return
+
+    if getattr(input_batch, "is_dummy", False):
+        _LAZY_PREV_LIVE_RIDS[didx] = set()
+        for pool in pools_seen.values():
+            if pool.consumed_slots_list:
+                for cs in pool.consumed_slots_list:
+                    pool.pending_acc.index_fill_(0, cs.clamp_min(0).long(), 0)
+                pool.consumed_slots_list.clear()
+            pool.step_is_lazy = False
+            pool.pending_commits_left = 0
+        return
+
+    req_ids = getattr(input_batch, "req_ids", None)
+    num_reqs = int(getattr(input_batch, "num_reqs", 0))
+    if req_ids is None or num_reqs <= 0:
+        _LAZY_PREV_LIVE_RIDS[didx] = set()
+        for pool in pools_seen.values():
+            if pool.consumed_slots_list:
+                for cs in pool.consumed_slots_list:
+                    pool.pending_acc.index_fill_(0, cs.clamp_min(0).long(), 0)
+                pool.consumed_slots_list.clear()
+            pool.step_is_lazy = False
+            pool.pending_commits_left = 0
+        return
+
+    # Pure CPU check (<2us): are ALL req_ids continuously alive from previous pure-Verify step?
+    cur_rids_slice = req_ids[:num_reqs]
+    prev_live = _LAZY_PREV_LIVE_RIDS.get(didx)
+    all_prev_live = (prev_live is not None) and all((r in prev_live) for r in cur_rids_slice)
+
+    if all_prev_live:
+        all_fast = True
+        for pool, meta in gdn_entries:
+            commit = getattr(meta, "recoverssm_commit", None)
+            if (
+                pool.consumed_slots_list
+                or int(getattr(meta, "num_spec_decodes", 0)) <= 0
+                or int(getattr(meta, "num_prefills", 0)) != 0
+                or int(getattr(meta, "num_decodes", 0)) != 0
+                or commit is None
+                or commit.block_table is not None
+            ):
+                all_fast = False
+                break
+        if all_fast:
+            for pool in pools_seen.values():
+                pool.step_is_lazy = True
+                pool.pending_commits_left = 0
+            for pool, meta in gdn_entries:
+                n_spec = int(meta.num_spec_decodes)
+                pool.consumed_slots_list.append(meta.recoverssm_commit.state_indices[:n_spec, 0])
+                pool.pending_commits_left += 1
+            _LAZY_PREV_LIVE_RIDS[didx] = set(cur_rids_slice)
+            return
+
+    # Slow / Transition Path (new request joined OR mixed/non-Verify batch):
+    uids_cpu = []
+    for rid in cur_rids_slice:
+        uid = _LAZY_REQ_UID.get(rid)
+        if uid is None:
+            uid = _LAZY_NEXT_UID
+            _LAZY_NEXT_UID = (_LAZY_NEXT_UID + 1) if _LAZY_NEXT_UID < 0x7FFFFFF0 else 1
+            _LAZY_REQ_UID[rid] = uid
+        uids_cpu.append(uid)
+
+    if len(_LAZY_REQ_UID) > 1024:
+        active_set = set(cur_rids_slice)
+        for k_rid in list(_LAZY_REQ_UID.keys()):
+            if k_rid not in active_set:
+                _LAZY_REQ_UID.pop(k_rid, None)
+
+    cur_uids_t = _async_copy_uids(uids_cpu, dev0)
+
+    # Clear any un-committed consumed slots from an aborted/skipped previous Verify step
+    for pool in pools_seen.values():
+        if pool.consumed_slots_list:
+            for cs in pool.consumed_slots_list:
+                pool.pending_acc.index_fill_(0, cs.clamp_min(0).long(), 0)
+            pool.consumed_slots_list.clear()
+        pool.pending_commits_left = 0
+        pool.step_is_lazy = True  # will be turned False if ANY group in pool is non-pure-verify
+
+    # Check if ALL groups qualify as pure Verify
+    all_groups_pure_verify = True
+    for _, meta in gdn_entries:
+        commit = getattr(meta, "recoverssm_commit", None)
+        if not (
+            int(getattr(meta, "num_spec_decodes", 0)) > 0
+            and int(getattr(meta, "num_prefills", 0)) == 0
+            and int(getattr(meta, "num_decodes", 0)) == 0
+            and commit is not None
+            and commit.block_table is None
+        ):
+            all_groups_pure_verify = False
+            break
+
+    if all_groups_pure_verify:
+        # Clean stale/reallocated slots AND stamp new owners across ALL GDN groups on the shared pool!
+        for pool, meta in gdn_entries:
+            commit = meta.recoverssm_commit
+            n_spec = int(meta.num_spec_decodes)
+            slots = commit.state_indices[:n_spec, 0]
+            req_idx = commit.request_indices
+            spec_uids = cur_uids_t.index_select(0, req_idx[:n_spec].long()) if req_idx is not None else cur_uids_t[:n_spec]
+            valid = slots > 0
+            safe_l = torch.where(valid, slots, 0).long()
+            owners = pool.pending_owner.index_select(0, safe_l)
+            cur_acc = pool.pending_acc.index_select(0, safe_l)
+            keep = (owners == spec_uids) & valid
+            pool.pending_acc.index_copy_(0, safe_l, torch.where(keep, cur_acc, 0))
+            pool.pending_owner.index_copy_(0, safe_l, torch.where(valid, spec_uids, 0))
+            pool.consumed_slots_list.append(slots)
+            pool.step_is_lazy = True
+            pool.pending_commits_left += 1
+        _LAZY_PREV_LIVE_RIDS[didx] = set(cur_rids_slice)
+    else:
+        for pool in pools_seen.values():
+            pool.step_is_lazy = False
+            pool.pending_commits_left = 0
+        # Compute non-spec uids once if needed
+        ns_uids_cached = None
+        for pool, meta in gdn_entries:
+            commit = getattr(meta, "recoverssm_commit", None)
+            ctx = getattr(meta, "recoverssm_context", None)
+            n_spec = int(getattr(meta, "num_spec_decodes", 0))
+            n_pre = int(getattr(meta, "num_prefills", 0))
+            n_dec = int(getattr(meta, "num_decodes", 0))
+            slot_parts = []
+            uid_parts = []
+            if n_spec > 0 and commit is not None:
+                s_sl = commit.state_indices[:n_spec, 0]
+                req_idx = commit.request_indices
+                s_u = cur_uids_t.index_select(0, req_idx[:n_spec].long()) if req_idx is not None else cur_uids_t[:n_spec]
+                slot_parts.append(s_sl.to(torch.int32))
+                uid_parts.append(s_u.to(torch.int32))
+            ns_n = n_dec + n_pre
+            ns_t = getattr(meta, "non_spec_state_indices_tensor", None)
+            if ns_n > 0 and ns_t is not None:
+                ns_sl = ns_t[:ns_n].to(torch.int32)
+                if ns_uids_cached is None:
+                    spec_mask_cpu = getattr(meta, "spec_sequence_masks_cpu", None)
+                    if spec_mask_cpu is not None:
+                        ns_uids_list = [uids_cpu[i] for i in range(num_reqs) if not bool(spec_mask_cpu[i])]
+                        ns_uids_cached = _async_copy_uids(ns_uids_list[:ns_n], dev0)
+                    else:
+                        ns_uids_cached = cur_uids_t[n_spec : n_spec + ns_n]
+                slot_parts.append(ns_sl)
+                uid_parts.append(ns_uids_cached[:ns_n])
+            if slot_parts:
+                all_s = torch.cat(slot_parts, dim=0) if len(slot_parts) > 1 else slot_parts[0]
+                all_u = torch.cat(uid_parts, dim=0) if len(uid_parts) > 1 else uid_parts[0]
+                _flush_lazy_slots_owner_checked(pool, ctx, all_s, all_u)
+        _LAZY_PREV_LIVE_RIDS[didx] = set()
+
+
 # ---------------- 2. WP-N1 Decode: Mega-GDN-Verify V2 (+ Fused RMSNormGated) ----------------
 def try_gdn_verify_v2(
     A_log: torch.Tensor,
@@ -486,16 +809,30 @@ def try_gdn_verify_v2(
         out_t = torch.empty((T, H_v, V), dtype=torch.bfloat16, device=dev)
 
     nw_per_head = 1 if (use_ng and nw_arg.numel() >= H_v * V) else 0
-    ext.run_gdn_mega_verify(
-        alog_f, a_b, b_b, bias_f, q_b, k_b, v_b,
-        checkpoint_state, replay_cache, qsl_i, sidx_i, z_b, nw_arg, out_t, ws_p, ws_y,
-        1.0 / math.sqrt(K), int(null_block_id), 1, int(use_ng), int(nw_per_head),
-        1.0, 20.0, float(norm_eps),
-    )
-    logger.info_once(
-        "WP-N1 Mega-GDN-Verify V2 ACTIVE (T=%d, B=%d, L=%d, fused_norm=%d)",
-        T, int(sidx_i.numel()), spec_query_len, use_ng,
-    )
+    _lazy_g = _LAZY_POOL_BY_PTR.get(checkpoint_state.data_ptr()) if is_gdn_lazy_commit_enabled() else None
+    if _lazy_g is not None:
+        ext.run_gdn_mega_verify(
+            alog_f, a_b, b_b, bias_f, q_b, k_b, v_b,
+            checkpoint_state, replay_cache, qsl_i, sidx_i, z_b, nw_arg, out_t, ws_p, ws_y,
+            1.0 / math.sqrt(K), int(null_block_id), 1, int(use_ng), int(nw_per_head),
+            1.0, 20.0, float(norm_eps),
+            _lazy_g.pending_acc, 1,
+        )
+        logger.info_once(
+            "WP-N1 Mega-GDN-Verify V3 LAZY ACTIVE (T=%d, B=%d, L=%d, fused_norm=%d)",
+            T, int(sidx_i.numel()), spec_query_len, use_ng,
+        )
+    else:
+        ext.run_gdn_mega_verify(
+            alog_f, a_b, b_b, bias_f, q_b, k_b, v_b,
+            checkpoint_state, replay_cache, qsl_i, sidx_i, z_b, nw_arg, out_t, ws_p, ws_y,
+            1.0 / math.sqrt(K), int(null_block_id), 1, int(use_ng), int(nw_per_head),
+            1.0, 20.0, float(norm_eps),
+        )
+        logger.info_once(
+            "WP-N1 Mega-GDN-Verify V2 ACTIVE (T=%d, B=%d, L=%d, fused_norm=%d)",
+            T, int(sidx_i.numel()), spec_query_len, use_ng,
+        )
     return out_t.unsqueeze(0), bool(use_ng)
 
 
@@ -533,6 +870,25 @@ def try_gdn_commit_v2(
     acc_i = commit_lens[:B] if commit_lens.dtype == torch.int32 else commit_lens[:B].to(torch.int32)
     src_i = state_indices[:B] if state_indices.dtype == torch.int32 else state_indices[:B].to(torch.int32)
     dst_i = final_state_indices[:B] if final_state_indices.dtype == torch.int32 else final_state_indices[:B].to(torch.int32)
+
+    if is_gdn_lazy_commit_enabled() and not torch.npu.is_current_stream_capturing():
+        _lg = _LAZY_POOL_BY_PTR.get(ref.checkpoint.data_ptr())
+        if _lg is not None and _lg.step_is_lazy:
+            _lg.null_block_id = int(null_block_id)
+            valid = src_i > null_block_id
+            src_l = torch.where(valid, src_i, 0).long()
+            safe_acc = torch.where(valid, acc_i, 0).to(torch.int32)
+            _lg.pending_acc.index_copy_(0, src_l, safe_acc)
+            _lg.has_pending = True
+            if _lg.pending_commits_left > 0:
+                _lg.pending_commits_left -= 1
+            if _lg.pending_commits_left == 0:
+                _lg.consumed_slots_list.clear()
+            logger.info_once(
+                "WP-N1 Mega-GDN-Commit V3 LAZY ACTIVE (ZERO commit kernel launched! NL=%d, B=%d)",
+                int(s_ptrs.numel()), B,
+            )
+            return True
 
     _use_async = is_gdn_commit_async() and not torch.npu.is_current_stream_capturing()
     _cores = int(os.environ.get("VLLM_ASCEND_GDN_COMMIT_CORES", "12"))

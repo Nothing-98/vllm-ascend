@@ -13,6 +13,7 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 |[#12](https://github.com/Nothing-98/vllm-ascend/pull/12)|[W4 · QSA V14 索引打包与 KV 扩容](STAGE4_WAVE4.md)|30481.1|27538.9|233765.0|C88 · 4773.2 / 19.3|C50 · 3561.7 / 16.0|86.87%|
 |[#13](https://github.com/Nothing-98/vllm-ascend/pull/13)|[W5 · GDN V6.2、QSA 预写与 HiSparse V2.6](STAGE5_WAVE5.md)|33595.7|29392.1|249352.7|C96 · 5171.0 / 19.8|C72 · 3553.4 / 19.9|86.87%|
 |[#14](https://github.com/Nothing-98/vllm-ascend/pull/14)|[W6 · Verify 融合 Sigmoid、同步 Commit 和 meta54](STAGE6_WAVE6.md)|同 W5|同 W5|同 W5|C104 · 5385.7 / 19.9|C72 · 3603.1 / 19.6|未重测|
+|[#15](https://github.com/Nothing-98/vllm-ascend/pull/15)|[W7 · Verify V3 延迟提交与共享池状态](STAGE7_WAVE7.md)|同 W5|同 W5|同 W5|C104 · 5236.2 / 19.7|C76 · 4041.7 / 19.8|未重测|
 
 ### 基线
 
@@ -69,3 +70,11 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 - P128_PC90 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=c9c0d5ba-fb72-4318-9e31-41dfac704507&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=ad307d5e-56d1-4f2b-b101-08569626ce63&aggregationMode=layer&executionScope=main)
 - D16 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2b4ecd64-219c-4177-8779-e46062273285&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=1501a1d1-7a05-4922-bb0c-2b6210539d63&aggregationMode=layer&executionScope=main)
 - D128 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=d9bd32e3-de15-44f0-b080-5e6de00ee107&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=8b60c948-3b10-499f-a3c8-9cda8df1e8fe&aggregationMode=layer&executionScope=main)
+
+### Wave-7
+
+- P16 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=eeba9ac2-3929-4c30-b356-9f6aa478fa84&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=a20e10f3-785f-4356-ac02-5b9ca64d0355&aggregationMode=layer&executionScope=main)
+- P128 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=38d90796-b0e6-498b-be50-b19c9187e297&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=632ed64c-38e5-4c00-b229-838fd0d97b1d&aggregationMode=layer&executionScope=main)
+- P128_PC90 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=79c96ae0-1185-4f3a-8be6-b3c557574874&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=91bf1f43-1ca1-4bc1-b956-63c9ed8e68fc&aggregationMode=layer&executionScope=main)
+- D16 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=fc84d051-ad67-441a-8ef4-e3eca9e16bcf&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=9ad95780-93e7-4ca9-a165-53000d4bdf0d&aggregationMode=layer&executionScope=main)
+- D128 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=6a7076f6-5dca-4b70-8805-661a0e9e8a02&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=86b447e7-efbb-425e-bd28-d861971f08c9&aggregationMode=layer&executionScope=main)

@@ -25,6 +25,7 @@ struct GdnMegaVerifyParams {
     int32_t use_qk_l2norm;
     int32_t use_gated_norm;
     int32_t norm_w_per_head;
+    int32_t use_lazy_commit;
     float scale;
     float softplus_beta;
     float softplus_threshold;
@@ -57,6 +58,7 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     GM_ADDR z_gm,
     GM_ADDR norm_w_gm,
     GM_ADDR out_gm,
+    GM_ADDR prev_acc_gm,
     GdnMegaVerifyParams p)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -151,13 +153,15 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(s_slot == 0 ? ev_mte2_mte1_s0 : ev_mte2_mte1_s1);
     };
 
-    // Prime pipeline with pair 0's S0 prefetch!
+    // Prime pipeline with pair 0's S0 prefetch (only when use_lazy_commit == 0)
     bool cur_v0 = false, cur_v1 = false;
     int64_t cur_off0 = 0, cur_off1 = 0;
     int32_t first_pair = static_cast<int32_t>(aicId);
     if (first_pair < num_pairs) {
         decode_pair(first_pair, cur_v0, cur_v1, cur_off0, cur_off1);
-        prefetch_pair_s0(0, cur_v0, cur_v1, cur_off0, cur_off1);
+        if (!p.use_lazy_commit) {
+            prefetch_pair_s0(0, cur_v0, cur_v1, cur_off0, cur_off1);
+        }
     }
 
     int32_t iter = 0;
@@ -165,13 +169,14 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         const int32_t slot = iter & 1;
         const int64_t slotBase = wsBase + static_cast<int64_t>(slot) * SLOT_ELEMS;
 
-        // Decode & IMMEDIATELY prefetch NEXT pair's S0 into the OTHER L1S slot!
         int32_t next_pair = pair + static_cast<int32_t>(aicNum);
         bool nxt_v0 = false, nxt_v1 = false;
         int64_t nxt_off0 = 0, nxt_off1 = 0;
         if (next_pair < num_pairs) {
             decode_pair(next_pair, nxt_v0, nxt_v1, nxt_off0, nxt_off1);
-            prefetch_pair_s0(slot ^ 1, nxt_v0, nxt_v1, nxt_off0, nxt_off1);
+            if (!p.use_lazy_commit) {
+                prefetch_pair_s0(slot ^ 1, nxt_v0, nxt_v1, nxt_off0, nxt_off1);
+            }
         }
 
         AscendC::CrossCoreWaitFlag(FLAG_P_READY);
@@ -180,6 +185,9 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         }
 
         if (cur_v0 || cur_v1) {
+            if (p.use_lazy_commit) {
+                prefetch_pair_s0(slot, cur_v0, cur_v1, cur_off0, cur_off1);
+            }
             if (has_l1p) { AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev_mte1_mte2_p); has_l1p = false; }
             AscendC::Nd2NzParams ndP{1, P_ROWS, HD, 0, HD, P_ROWS, 1, 0};
             if (cur_v0) AscendC::DataCopy(l1P[0], gWsP[slotBase], ndP);
@@ -323,6 +331,12 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     AscendC::TBuf<AscendC::TPosition::VECCALC> decUbBuf;    // [16] fp32 = 64 B (for DataCopyPad decay)
     AscendC::TBuf<AscendC::TPosition::VECCALC> alogBuf;     // [64] fp32 = 256 B
     AscendC::TBuf<AscendC::TPosition::VECCALC> biasBuf;     // [64] fp32 = 256 B
+    AscendC::TBuf<AscendC::TPosition::VECCALC> prevKBuf;    // [4, 128] fp32 = 2 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> prevDecBuf;  // [8, 8] fp32 = 256 B
+    AscendC::TBuf<AscendC::TPosition::VECCALC> cBrcbBuf;    // [64, 8] fp32 = 2 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> sInBuf;      // 2 * [64, 128] bf16 = 32 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> sOutBuf;     // 2 * [64, 128] bf16 = 32 KB
+    AscendC::TBuf<AscendC::TPosition::VECCALC> sFp32Buf;    // [64, 128] fp32 = 32 KB
 
     pipe.InitBuffer(qBf16Buf, MAX_L * HD * 2);
     pipe.InitBuffer(kBf16Buf, MAX_L * HD * 2);
@@ -345,7 +359,13 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     pipe.InitBuffer(decUbBuf, 64 * 4);
     pipe.InitBuffer(alogBuf, 64 * 4);
     pipe.InitBuffer(biasBuf, 64 * 4);
-    // Total UB ~ 86 KB << 192 KB!
+    pipe.InitBuffer(prevKBuf, 4 * HD * 4);
+    pipe.InitBuffer(prevDecBuf, MAX_L * 8 * 4);
+    pipe.InitBuffer(cBrcbBuf, 64 * 8 * 4);
+    pipe.InitBuffer(sInBuf, 2 * 64 * HD * 2);
+    pipe.InitBuffer(sOutBuf, 2 * 64 * HD * 2);
+    pipe.InitBuffer(sFp32Buf, 64 * HD * 4);
+    // Total UB ~ 182.0 KB < 192 KB!
 
     auto qBf16 = qBf16Buf.Get<bfloat16_t>();
     auto kBf16 = kBf16Buf.Get<bfloat16_t>();
@@ -368,10 +388,17 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     auto decUb = decUbBuf.Get<float>();
     auto alogF32 = alogBuf.Get<float>();
     auto biasF32 = biasBuf.Get<float>();
+    auto prevKF32 = prevKBuf.Get<float>();
+    auto prevDecUb = prevDecBuf.Get<float>();
+    auto cBrcb = cBrcbBuf.Get<float>();
+    auto sInAll = sInBuf.Get<bfloat16_t>();
+    auto sOutAll = sOutBuf.Get<bfloat16_t>();
+    auto sFp32 = sFp32Buf.Get<float>();
 
     AscendC::GlobalTensor<float> gAlog, gBias, gReplay, gWsY;
     AscendC::GlobalTensor<uint16_t> gA, gB;
-    AscendC::GlobalTensor<bfloat16_t> gQ, gK, gV, gZ, gNormW, gOut, gWsP;
+    AscendC::GlobalTensor<bfloat16_t> gQ, gK, gV, gZ, gNormW, gOut, gWsP, gState;
+    AscendC::GlobalTensor<int32_t> gPrevAcc;
     gAlog.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a_log_gm));
     gBias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dt_bias_gm));
     gA.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(a_gm));
@@ -385,6 +412,10 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     gReplay.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(replay_gm));
     gWsP.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.ws_p_addr));
     gWsY.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.ws_y_addr));
+    gState.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(state_gm));
+    if (p.use_lazy_commit) {
+        gPrevAcc.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(prev_acc_gm));
+    }
 
     const int32_t hv_aligned = ((p.H_v + 7) / 8) * 8;
     AscendC::DataCopy(alogF32, gAlog, hv_aligned);
@@ -414,15 +445,137 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     const bool skip_p_write = (pair_shares_k && subId == 1);
 
     const auto ev_out_mte3 = pipe.AllocEventID<AscendC::HardEvent::MTE3_V>();
+    const auto ev_out_mte3_mte2 = pipe.AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
     const auto ev_p_mte3 = pipe.AllocEventID<AscendC::HardEvent::MTE3_V>();
+    const auto ev_s_mte3_0 = pipe.AllocEventID<AscendC::HardEvent::MTE3_V>();
+    const auto ev_s_mte3_1 = pipe.AllocEventID<AscendC::HardEvent::MTE3_V>();
     bool has_out_mte3 = false;
+    bool has_out_mte3_mte2 = false;
     bool has_p_mte3 = false;
+    bool has_s_mte3[2] = {false, false};
+
+    // Helper: lazy-commit one task (S0 -> S1 in UB -> async MTE3 gState).
+    // Uses corrF32 (free before Phase 4!), prevKF32, prevDecUb, tmpF32 (free after Phase 2!),
+    // cBrcb, sInAll, sOutAll, sFp32. Leaves kF32, qF32, vF32, zF32, decUb untouched!
+    int32_t pf_prev_acc = 0;
+    int64_t pf_sBase = 0;
+
+    auto prefetch_commit_task = [&](int32_t c_task) __aicore__ {
+        pf_prev_acc = 0;
+        if (!p.use_lazy_commit || c_task >= num_tasks) return;
+        const int32_t c_req = c_task / p.H_v;
+        const int32_t c_ih = c_task % p.H_v;
+        const int32_t c_bos = gQsl.GetValue(c_req);
+        const int32_t c_eos = gQsl.GetValue(c_req + 1);
+        const int32_t c_sidx = gSidx.GetValue(c_req);
+        if ((c_eos - c_bos) <= 0 || c_sidx <= p.null_block_id) return;
+        int32_t prev_acc = gPrevAcc.GetValue(c_sidx);
+        if (prev_acc > p.L_cap) prev_acc = p.L_cap;
+        if (prev_acc > 4) prev_acc = 4;
+        if (prev_acc <= 0) return;
+
+        constexpr uint32_t HALF_V = 64;
+        constexpr uint32_t HALF_ELEMS = HALF_V * HD;
+        pf_prev_acc = prev_acc;
+        pf_sBase = static_cast<int64_t>(c_sidx) * p.state_slot_stride +
+                   static_cast<int64_t>(c_ih) * HD * HD;
+        const int64_t rBase = static_cast<int64_t>(c_sidx) * p.replay_slot_stride +
+                              static_cast<int64_t>(c_ih) * p.L_cap * REPLAY_DIM;
+        AscendC::DataCopyExtParams cp128{1, HD * 4, 0, 0, 0};
+        AscendC::DataCopyExtParams cp1{1, 4, 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad0{false, 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad1{true, 0, 7, 0.0f};
+
+        AscendC::DataCopy(sInAll[0], gState[pf_sBase], HALF_ELEMS);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
+        AscendC::DataCopy(sInAll[HALF_ELEMS], gState[pf_sBase + HALF_ELEMS], HALF_ELEMS);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+        for (int32_t t = 0; t < prev_acc; ++t) {
+            int64_t rt = rBase + static_cast<int64_t>(t) * REPLAY_DIM;
+            AscendC::DataCopyPad(prevDecUb[t * 8], gReplay[rt + 2 * HD], cp1, pad1);
+            AscendC::DataCopyPad(corrF32[t * HD], gReplay[rt], cp128, pad0);
+            AscendC::DataCopyPad(prevKF32[t * HD], gReplay[rt + HD], cp128, pad0);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID7);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID7);
+    };
+
+    auto finish_commit_task = [&]() __aicore__ {
+        if (pf_prev_acc <= 0) return;
+        const int32_t prev_acc = pf_prev_acc;
+        pf_prev_acc = 0;
+        constexpr uint32_t HALF_V = 64;
+        constexpr uint32_t HALF_ELEMS = HALF_V * HD;
+        AscendC::BinaryRepeatParams outerParams(1, 1, 0, 16, 0, 1);
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID7);
+        float pd_arr[4], pw_arr[4];
+        float p_alpha = 1.0f;
+        for (int32_t t = 0; t < prev_acc; ++t) {
+            pd_arr[t] = prevDecUb.GetValue(t * 8);
+            p_alpha *= pd_arr[t];
+        }
+        float psuf = 1.0f;
+        for (int32_t t = prev_acc - 1; t >= 0; --t) {
+            pw_arr[t] = psuf;
+            psuf *= pd_arr[t];
+        }
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID7);
+        for (int32_t t = 0; t < prev_acc - 1; ++t) {
+            AscendC::Muls(corrF32[t * HD], corrF32[t * HD], pw_arr[t], HD);
+        }
+        if (prev_acc > 1) AscendC::PipeBarrier<PIPE_V>();
+
+        for (int32_t hh = 0; hh < 2; ++hh) {
+            const uint32_t s = static_cast<uint32_t>(hh);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(hh == 0 ? EVENT_ID5 : EVENT_ID6);
+            AscendC::Cast(sFp32, sInAll[s * HALF_ELEMS], AscendC::RoundMode::CAST_NONE, HALF_ELEMS);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(sFp32, sFp32, p_alpha, HALF_ELEMS);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            const uint32_t v_base = s * HALF_V;
+            for (int32_t t = 0; t < prev_acc; ++t) {
+                AscendC::Brcb(cBrcb, corrF32[t * HD + v_base], 8, AscendC::BrcbRepeatParams(1, 8));
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(tmpF32[0], prevKF32[t * HD], cBrcb, 64, HALF_V, outerParams);
+                AscendC::Mul(tmpF32[64], prevKF32[t * HD + 64], cBrcb, 64, HALF_V, outerParams);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(sFp32, sFp32, tmpF32, HALF_ELEMS);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+
+            if (has_s_mte3[hh]) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(hh == 0 ? ev_s_mte3_0 : ev_s_mte3_1);
+                has_s_mte3[hh] = false;
+            }
+            AscendC::Cast(sOutAll[s * HALF_ELEMS], sFp32, AscendC::RoundMode::CAST_RINT, HALF_ELEMS);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(hh == 0 ? EVENT_ID5 : EVENT_ID6);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(hh == 0 ? EVENT_ID5 : EVENT_ID6);
+            AscendC::DataCopy(gState[pf_sBase + s * HALF_ELEMS], sOutAll[s * HALF_ELEMS], HALF_ELEMS);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(hh == 0 ? ev_s_mte3_0 : ev_s_mte3_1);
+            has_s_mte3[hh] = true;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
+    };
+
+    auto lazy_commit_task = [&](int32_t c_task) __aicore__ {
+        prefetch_commit_task(c_task);
+        finish_commit_task();
+    };
 
     auto bf16_to_f32 = [](uint16_t raw) __aicore__ -> float {
         uint32_t bits = static_cast<uint32_t>(raw) << 16;
         return *reinterpret_cast<float*>(&bits);
     };
     __ubuf__ uint16_t* pAb = reinterpret_cast<__ubuf__ uint16_t*>(abU16.GetPhyAddr());
+
+    // Prime first task's lazy commit so pair 0's S1 is ready before iter 0's FLAG_P_READY!
+    if (static_cast<int32_t>(aicId) < num_pairs) {
+        lazy_commit_task(static_cast<int32_t>(aicId) * 2 + static_cast<int32_t>(subId));
+    }
 
     int32_t iter = 0;
     for (int32_t pair = static_cast<int32_t>(aicId); pair < num_pairs; pair += static_cast<int32_t>(aicNum), ++iter) {
@@ -446,6 +599,7 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         const int32_t sidx = gSidx.GetValue(req);
 
         if (qlen <= 0 || sidx <= p.null_block_id) {
+            if (has_out_mte3_mte2) { AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev_out_mte3_mte2); has_out_mte3_mte2 = false; }
             if (qlen > 0 && sidx <= p.null_block_id) {
                 if (has_out_mte3) { AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_out_mte3); has_out_mte3 = false; }
                 AscendC::Duplicate(outF32, 0.0f, qlen * HD);
@@ -459,15 +613,18 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
                 has_out_mte3 = true;
             }
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_P_READY);
+            lazy_commit_task((pair + static_cast<int32_t>(aicNum)) * 2 + static_cast<int32_t>(subId));
             AscendC::CrossCoreWaitFlag(FLAG_Y_READY);
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(FLAG_DONE);
             continue;
         }
 
-        // Wait previous replay/out MTE3 before overwriting kF32/corrF32/outBf16!
+        // Wait previous replay/out MTE3 (both V and MTE2) before overwriting kF32/corrF32/outBf16!
         if (has_out_mte3) { AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_out_mte3); has_out_mte3 = false; }
+        if (has_out_mte3_mte2) { AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev_out_mte3_mte2); has_out_mte3_mte2 = false; }
 
-        // ---- Phase 1: Bulk DMA load Q, K, V, Z, norm_w AND a, b in ONE burst! ----
+        // ---- Phase 1: Bulk DMA load Q, K, V, Z, a, b + PREFETCH next_pair's S0 & prev_replay! ----
+        prefetch_commit_task((pair + static_cast<int32_t>(aicNum)) * 2 + static_cast<int32_t>(subId));
         {
             AscendC::DataCopyParams cpQK{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_qk - HD) * 2) / 32), 0};
             int64_t qkOff = static_cast<int64_t>(bos) * stride_qk + static_cast<int64_t>(i_k) * HD;
@@ -634,7 +791,10 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
             }
         }
 
-        // ---- Phase 3: Wait Y = P @ S0^T from AIC -> release slot immediately! ----
+        // ---- Phase 2.5 (V3 MIX-PIPE-PREFETCH): Finish prefetched commit(next_pair) while AIC computes Mmad! ----
+        finish_commit_task();
+
+        // ---- Phase 3: Wait Y = P @ S1^T from AIC (0us stall!) -> release slot immediately! ----
         AscendC::CrossCoreWaitFlag(FLAG_Y_READY);
         AscendC::DataCopy(yF32, gWsY[subBase], P_ROWS * HD);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
@@ -734,11 +894,16 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         AscendC::DataCopyParams cpOut{static_cast<uint16_t>(qlen), (HD * 2) / 32, 0, static_cast<uint16_t>(((stride_vo - HD) * 2) / 32)};
         AscendC::DataCopy(gOut[static_cast<int64_t>(bos) * stride_vo + static_cast<int64_t>(i_h) * HD], outBf16, cpOut);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev_out_mte3);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev_out_mte3_mte2);
         has_out_mte3 = true;
+        has_out_mte3_mte2 = true;
     }
 
     if (has_out_mte3) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_out_mte3);
+    if (has_out_mte3_mte2) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev_out_mte3_mte2);
     if (has_p_mte3) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_p_mte3);
+    if (has_s_mte3[0]) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_s_mte3_0);
+    if (has_s_mte3[1]) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_s_mte3_1);
     AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 }
@@ -750,7 +915,7 @@ void launch_gdn_mega_verify(
     void* a_log, void* a, void* b, void* dt_bias,
     void* q, void* k, void* v, void* state, void* replay,
     void* qsl, void* sidx, void* z, void* norm_w, void* out,
-    void* ws_p, void* ws_y,
+    void* ws_p, void* ws_y, void* prev_acc,
     GdnMegaVerifyParams p)
 {
     p.ws_p_addr = reinterpret_cast<uint64_t>(ws_p);
@@ -775,5 +940,6 @@ void launch_gdn_mega_verify(
         reinterpret_cast<uint8_t*>(z),
         reinterpret_cast<uint8_t*>(norm_w),
         reinterpret_cast<uint8_t*>(out),
+        reinterpret_cast<uint8_t*>(prev_acc),
         p);
 }

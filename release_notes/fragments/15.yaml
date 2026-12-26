@@ -1,0 +1,5 @@
+pr: 15
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can apply pending updates in Verify and share slot state across GDN groups.
