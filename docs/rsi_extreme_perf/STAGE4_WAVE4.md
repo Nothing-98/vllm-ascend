@@ -17,10 +17,22 @@ P 为输入吞吐，D 为 AISBench 输出吞吐，单位 tok/s。D 目标输出 
 
 |场景|请求并发|吞吐 / TPOT|工作台|
 |---|---:|---:|---|
-|P16|4|30481.1|待双秩验收|
-|P128|4|27538.9|待双秩验收|
-|P128_PC90|4|233765.0|待双秩验收|
-|D16|88|4773.2 / 19.3|待双秩验收|
-|D128|50|3561.7 / 16.0|待双秩验收|
+|P16|4|30481.1|[PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=d54f74fb-06aa-4082-9bf6-63c5319065ce&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=562acdfc-d740-406b-a15b-0c06e2a00a9b&aggregationMode=layer&executionScope=main)|
+|P128|4|27538.9|[PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=560c0e5e-f1dc-4937-99f2-284a5f3b1066&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=e32eb452-f870-4167-a1e6-990f4da02e73&aggregationMode=layer&executionScope=main)|
+|P128_PC90|4|233765.0|[PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=8757c768-3a44-4fcf-92d5-67799f0b4289&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=8fe0b9cc-a37b-45a6-897d-42940e98d09d&aggregationMode=layer&executionScope=main)|
+|D16|88|4773.2 / 19.3|[DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=b846f1cb-d53c-4a63-a38e-c72d4d6c8eab&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2f90727b-177d-4f1f-b17e-03a2a527c3b5&aggregationMode=layer&executionScope=main)|
+|D128|50|3561.7 / 16.0|[DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=6c9588bc-1083-4fe8-a953-12cb57dad77b&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=9a332645-c1a7-494e-a3d7-cc6026528e5a&aggregationMode=layer&executionScope=main)|
 
 GPQA Diamond 198 为 86.87%。C56 读到 3753.3 tok/s、15.9 ms，实际峰值为 50。P 数据取 V6 关闭后的 A/B，D 数据取五场景扫描，两个窗口分开记录。
+
+## R013 独立复采窗口
+
+下表单列本次采集所对应的独立压测，单位 tok/s。P 用输入吞吐，D 用输出吞吐。P 前两档使用独立输入，正式窗和采集窗命中率均须低于 5%。采集窗单列 P 命中或 D 开始、中段、结束的实际并发。
+
+|场景|请求 C|AISBench|ServerSteady|时延|正式 P 命中|采集窗|MTP 采信|
+|---|---:|---:|---:|---|---:|---|---:|
+|S1_P16_C4|4|18920.2|—|TTFT 3286.1 ms|0.0%|0.0%|—|
+|S2_P128_C4|4|25259.8|—|TTFT 16992.7 ms|0.0%|0.0%|—|
+|S3_P128_PC90_C4|4|192859.0|—|TTFT 2508.4 ms|89.65%|89.65%|—|
+|S4_D16|88|3610.8|4291.0|TPOT 19.2 ms|98.44%|采集并发88/88/88|66.24%|
+|S5_D128|50|2446.9|2796.7|TPOT 16.5 ms|99.32%|采集并发48/48/48|67.64%|
