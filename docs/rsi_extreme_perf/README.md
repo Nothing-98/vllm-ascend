@@ -68,11 +68,11 @@ W7、W8 的服务端同期吞吐另列在各阶段文档。C80 窗口超过 20 m
 
 ### Wave-6
 
-- P16 · 待双秩验收
-- P128 · 待双秩验收
-- P128_PC90 · 待双秩验收
-- D16 · 待双秩验收
-- D128 · 待双秩验收
+- P16 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=f4f0c9ed-baeb-4d86-865b-b9b6d36854d0&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=b379c540-599c-46d8-b517-5c476dc74beb&aggregationMode=layer&executionScope=main)
+- P128 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=8948d074-204d-4bcf-ace7-1de93361a88f&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=6ebae755-1ef2-4b6d-82d7-64b7b2413e22&aggregationMode=layer&executionScope=main)
+- P128_PC90 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=c9c0d5ba-fb72-4318-9e31-41dfac704507&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=ad307d5e-56d1-4f2b-b101-08569626ce63&aggregationMode=layer&executionScope=main)
+- D16 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2b4ecd64-219c-4177-8779-e46062273285&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=1501a1d1-7a05-4922-bb0c-2b6210539d63&aggregationMode=layer&executionScope=main)
+- D128 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=d9bd32e3-de15-44f0-b080-5e6de00ee107&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=8b60c948-3b10-499f-a3c8-9cda8df1e8fe&aggregationMode=layer&executionScope=main)
 
 ### Wave-7
 
