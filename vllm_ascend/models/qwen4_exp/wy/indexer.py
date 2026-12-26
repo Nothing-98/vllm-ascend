@@ -98,6 +98,11 @@ def forward(layer,pos,x):
     codes,scales=torch_npu.npu_dynamic_quant(x)
     z=torch_npu.npu_quant_matmul(codes,packed.weight,packed.scales,pertoken_scale=scales,output_dtype=BF)
     main,index=z.split((9216,640),dim=1)
+    from vllm_ascend.models.qwen4_exp.mega_kernels import is_qli_preprep_enabled, is_qsa_prewrite_enabled
+    if is_qsa_prewrite_enabled() or is_qli_preprep_enabled():
+        w5_out = layer._forward_int8_c8_wave5(pos, x, main, index)
+        if w5_out is not None:
+            return w5_out
     q,k,v,g=layer._project_qkv_gate(main.contiguous(),pos)
     index=index.contiguous()
     out = x.new_empty((len(x),16,256))
