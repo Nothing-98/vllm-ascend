@@ -10,7 +10,7 @@
 
 沿用上一阶段配置。r369 + vllm-ascend 32990265，vLLM c966421b，Qwen4-35B-A3B W4A8C8，MTP3。两张 Ascend A3 卡共四个 Die，1P1D，P 为 PP2，D 为 DP2/EP2，TP1。
 
-实验分支保留实测开关。CANN 环境中从 csrc/rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。重新构建 tools/rsi_hisparse/build.sh，D128 设 S42_LIMIT=40、S42_HOT=3072、S42_SK_MODE=sk3、util=0.880。保持 V3 延迟提交。验证脚本为 tools/rsi_hisparse/validate_shared_pool.py。
+实验分支保留实测开关。CANN 环境中从 csrc/qwen4_rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。重新构建 csrc/qwen4_rsi/hisparse/build.sh，D128 设 S42_LIMIT=40、S42_HOT=3072、S42_SK_MODE=sk3、util=0.880。保持 V3 延迟提交。验证脚本为 csrc/qwen4_rsi/hisparse/validate_shared_pool.py。
 
 ## 历史性能和双秩采集
 

@@ -10,7 +10,7 @@
 
 沿用上一阶段配置。r369 + vllm-ascend 32990265，vLLM c966421b，Qwen4-35B-A3B W4A8C8，MTP3。两张 Ascend A3 卡共四个 Die，1P1D，P 为 PP2，D 为 DP2/EP2，TP1。
 
-实验分支保留实测开关。CANN 环境中从 csrc/rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。P 开启 VLLM_ASCEND_MEGA_GDN_PREFILL_V6、VLLM_ASCEND_MEGA_GDN_PREFILL_V62、VLLM_ASCEND_MEGA_UNION_PREP。构建 gdn_v62、qsa_prewrite、qli_preprep、union_prep。D128 设 S42=1、S42_HOT=3072、S42_LIMIT=36。运行 tools/rsi_hisparse/build.sh，挂载该目录为 /pd-run，把 /pd-run/src 加入 PYTHONPATH。进入 csrc/rsi/dqsa_r036，创建 lib 目录，执行 bash src/build.sh pref blockwrite，将 lib/pref.so 以 libdqsa_r036.so 放入模型 qwen4_exp 目录。
+实验分支保留实测开关。CANN 环境中从 csrc/qwen4_rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。P 开启 VLLM_ASCEND_MEGA_GDN_PREFILL_V6、VLLM_ASCEND_MEGA_GDN_PREFILL_V62、VLLM_ASCEND_MEGA_UNION_PREP。构建 gdn_v62、qsa_prewrite、qli_preprep、union_prep。D128 设 S42=1、S42_HOT=3072、S42_LIMIT=36。运行 csrc/qwen4_rsi/hisparse/build.sh，挂载该目录为 /pd-run，把 /pd-run/src 加入 PYTHONPATH。进入 csrc/qwen4_rsi/dqsa_r036，创建 lib 目录，执行 bash src/build.sh pref blockwrite，将 lib/pref.so 以 libdqsa_r036.so 放入模型 qwen4_exp 目录。
 
 ## 历史性能和双秩采集
 

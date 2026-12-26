@@ -10,7 +10,7 @@
 
 沿用上一阶段配置。r369 + vllm-ascend 32990265，vLLM c966421b，Qwen4-35B-A3B W4A8C8，MTP3。两张 Ascend A3 卡共四个 Die，1P1D，P 为 PP2，D 为 DP2/EP2，TP1。
 
-实验分支保留实测开关。CANN 环境中从 csrc/rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。P 设 VLLM_QWEN4_P185=1，D 设 VLLM_ASCEND_HC_CV_ROLE=decode，关闭 VLLM_QWEN4_HALF_HEAD。构建 qsa_v13。
+实验分支保留实测开关。CANN 环境中从 csrc/qwen4_rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。P 设 VLLM_QWEN4_P185=1，D 设 VLLM_ASCEND_HC_CV_ROLE=decode，关闭 VLLM_QWEN4_HALF_HEAD。构建 qsa_v13。
 
 ## 历史性能和双秩采集
 

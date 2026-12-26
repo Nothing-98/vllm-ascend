@@ -10,7 +10,7 @@
 
 沿用上一阶段配置。r369 + vllm-ascend 32990265，vLLM c966421b，Qwen4-35B-A3B W4A8C8，MTP3。两张 Ascend A3 卡共四个 Die，1P1D，P 为 PP2，D 为 DP2/EP2，TP1。
 
-实验分支保留实测开关。CANN 环境中从 csrc/rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。构建 gdn_verify，指定 VLLM_ASCEND_W6_BUILD_DIR=/workspace/build_w6、VLLM_ASCEND_MEGA_GDN_COMMIT_ASYNC=0、VLLM_ASCEND_GDN_COMMIT_CORES=48、S53_LIVE_TUNE=0。配套实验设 S54_META=1、D128 util=0.880。
+实验分支保留实测开关。CANN 环境中从 csrc/qwen4_rsi 下的相应模块执行 bash build.sh，编译产物不随源码提交。构建 gdn_verify，指定 VLLM_ASCEND_W6_BUILD_DIR=/workspace/build_w6、VLLM_ASCEND_MEGA_GDN_COMMIT_ASYNC=0、VLLM_ASCEND_GDN_COMMIT_CORES=48、S53_LIVE_TUNE=0。配套实验设 S54_META=1、D128 util=0.880。
 
 ## 历史性能和双秩采集
 
