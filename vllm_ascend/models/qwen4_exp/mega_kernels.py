@@ -195,15 +195,14 @@ def _alloc_qsa_ws(device: torch.device, max_groups: int, max_m: int, max_u: int,
         "max_sk": max_sk,
         "q_int8": torch.empty((max_groups, H_KV, max_m, D), dtype=torch.int8, device=device),
         "q_scale": torch.empty((max_groups, H_KV, max_m), dtype=torch.float32, device=device),
-        "union_meta": torch.empty((max_groups, 16), dtype=torch.int32, device=device),
+        "union_meta": torch.empty((max_groups, 32), dtype=torch.int32, device=device),
         "piece_info": torch.empty((max_groups, max_pieces), dtype=torch.int64, device=device),
         "tile_piece_range": torch.empty((max_groups, max_tiles, 2), dtype=torch.int32, device=device),
-        "union_k_scale": torch.empty((max_groups, H_KV, max_u * 4), dtype=torch.float32, device=device),
-        "union_blk_mask": torch.empty((max_groups, max_u), dtype=torch.uint8, device=device),
+        "union_blk_mask": torch.empty((max_groups, max_u), dtype=torch.uint16, device=device),
         "union_blk_id": torch.empty((max_groups, max_u), dtype=torch.int32, device=device),
-        "ws_s": torch.empty((24, 2, 64, 128), dtype=torch.int32, device=device),
-        "ws_p": torch.empty((24, 2, 64, 128), dtype=torch.int8, device=device),
-        "ws_o": torch.empty((24, 2, 64, 256), dtype=torch.int32, device=device),
+        "ws_s": torch.empty((24, 2, 128, 128), dtype=torch.int32, device=device),
+        "ws_p": torch.empty((24, 2, 128, 128), dtype=torch.int8, device=device),
+        "ws_o": torch.empty((24, 2, 128, 256), dtype=torch.int32, device=device),
         "partial_o": torch.empty((max_groups, H_KV, max_sk, max_m, D), dtype=torch.float32, device=device),
         "partial_lse": torch.empty((max_groups, H_KV, max_sk, max_m, 2), dtype=torch.float32, device=device),
     }
@@ -235,7 +234,7 @@ def preallocate_mega_state(device: torch.device) -> None:
         _load_ext("gdn_commit", "gdn_commit_ext")
     if is_qsa_mega_enabled():
         _get_ws_qsa_decode(device)
-        _load_ext("qsa_v12", "qsa_c8_union_ext")
+        _load_ext("qsa_v13", "qsa_v13_ext")
     logger.info_once("Pre-allocated Mega-Kernel eager global workspaces on %s (outside ACLGraph)", device)
 
 
@@ -582,7 +581,7 @@ def try_qsa_c8_union(
     prefill_kv_length: int | None,
     reuse_selection: bool = False,
 ) -> bool:
-    if not is_qsa_mega_enabled() or reuse_selection:
+    if not is_qsa_mega_enabled():
         return False
     if query.device.type != "npu" or query.dtype != torch.bfloat16:
         return False
@@ -595,7 +594,7 @@ def try_qsa_c8_union(
     if T <= 0:
         return False
 
-    ext = _load_ext("qsa_v12", "qsa_c8_union_ext")
+    ext = _load_ext("qsa_v13", "qsa_v13_ext")
     if ext is None:
         return False
 
@@ -653,7 +652,6 @@ def try_qsa_c8_union(
     umeta = ws["union_meta"][:B]
     pinfo = ws["piece_info"][:B]
     trange = ws["tile_piece_range"][:B]
-    uks = ws["union_k_scale"][:B]
     ubm = ws["union_blk_mask"][:B]
     ubi = ws["union_blk_id"][:B]
     po = ws["partial_o"][:B, :, :sk, :M_pad, :]
@@ -667,23 +665,22 @@ def try_qsa_c8_union(
         gate_arg = _get_empty_bf16(dev)
         fused_gate = False
 
-    ext.run_prepare(
+    ext.qsa_v13_prepare(
         query.contiguous(), ci_i.contiguous(), bt_i.contiguous(), t2r.contiguous(),
-        lpos.contiguous(), slens.contiguous(), ks, grp_toks,
-        q_int8, q_scale, umeta, pinfo, trange, uks, ubm, ubi,
-        1, 1.0 / math.sqrt(256.0), int(ks.stride(0)), int(ks.stride(1)),
+        lpos.contiguous(), slens.contiguous(), grp_toks,
+        q_int8, q_scale, umeta, pinfo, trange, ubm, ubi,
+        1, 1.0 / math.sqrt(256.0),
     )
-    ext.run_attn_v2(
+    ext.qsa_v13_attn(
         q_int8, q_scale, key_cache, value_cache, ks, v_scale.contiguous(),
         grp_toks, umeta, pinfo, trange, ubm, ubi,
-        ws["ws_s"], ws["ws_p"], ws["ws_o"], output, po, pl, gate_arg,
-        int(key_cache.stride(0)), int(key_cache.stride(1)),
-        int(ks.stride(0)), int(ks.stride(1)), 0, int(sk),
+        ws["ws_s"], ws["ws_p"], ws["ws_o"], output,
+        0, int(sk), po, pl, gate_arg, 1 if fused_gate else 0,
     )
     if fused_gate:
         _TLS.qsa_gate_done = True
     logger.info_once(
-        "WP-N2 Mega-QSA-SparseCore V12 ACTIVE (T=%d, B=%d, G=%d, sk=%d, prefill=%s, fused_gate=%s)",
-        T, B, G, sk, grouped_prefill, fused_gate,
+        "Wave-2 Mega-QSA-SparseCore V13 ACTIVE (T=%d, B=%d, G=%d, sk=%d, prefill=%s, reuse=%s, fused_gate=%s)",
+        T, B, G, sk, grouped_prefill, reuse_selection, fused_gate,
     )
     return True
