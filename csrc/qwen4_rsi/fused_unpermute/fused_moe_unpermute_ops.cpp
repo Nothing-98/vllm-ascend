@@ -10,6 +10,7 @@ extern "C" void launch_fused_moe_unpermute(
     void* out,
     int32_t T,
     int32_t M,
+    int32_t probs_is_fp32,
     int32_t nblk,
     void* stream);
 
@@ -22,6 +23,14 @@ static torch::Tensor unpermute_npu(
     int32_t T = static_cast<int32_t>(probs.size(0));
     int32_t M = static_cast<int32_t>(permuted_tokens.size(0));
     int32_t H = static_cast<int32_t>(permuted_tokens.size(1));
+    int32_t probs_is_fp32 = 0;
+    if (probs.scalar_type() == torch::kFloat32) {
+        probs_is_fp32 = 1;
+    } else if (probs.scalar_type() == torch::kBFloat16) {
+        probs_is_fp32 = 0;
+    } else {
+        TORCH_CHECK(false, "fused_moe_unpermute V2 expects float32 or bfloat16 probs, got ", probs.scalar_type());
+    }
     auto out = torch::empty({T, H}, permuted_tokens.options());
     auto stream = c10_npu::getCurrentNPUStream().stream();
     launch_fused_moe_unpermute(
@@ -29,7 +38,7 @@ static torch::Tensor unpermute_npu(
         sorted_indices.data_ptr(),
         probs.data_ptr(),
         out.data_ptr(),
-        T, M, static_cast<int32_t>(nblk), stream);
+        T, M, probs_is_fp32, static_cast<int32_t>(nblk), stream);
     return out;
 }
 

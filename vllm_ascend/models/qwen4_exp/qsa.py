@@ -2373,11 +2373,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         idx_qk: torch.Tensor,
     ) -> torch.Tensor | None:
         from .mega_kernels import (
+            can_use_mega_p_qsa,
             clear_qli_prepped_query,
+            get_mega_p_qsa_q_buffers,
             is_qsa_gate_fused_enabled,
             pop_qsa_gate_done,
             set_qli_prepped_query,
             set_qsa_gate_ctx,
+            try_mega_p_qsa_c8,
             try_mega_qli_preprep,
             try_mega_qsa_prewrite_qkv,
         )
@@ -2408,6 +2411,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             return None
 
         need_union_kv = getattr(main_metadata, "qsa_request_plan", None) is not None
+        q_bufs = (
+            get_mega_p_qsa_q_buffers(qkv.device, num_tokens)
+            if (need_union_kv and can_use_mega_p_qsa(self, main_metadata, raw_metadata, self.kv_cache, num_tokens))
+            else None
+        )
+        use_mega_p = q_bufs is not None
         query = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
         gate = qkv.new_empty((rows, self.num_heads * self.head_dim))
         wrote_c8, k_rot, v_cur = try_mega_qsa_prewrite_qkv(
@@ -2418,7 +2427,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             query,
             gate[:num_tokens],
             self.kv_cache,
-            write_k_rot=need_union_kv,
+            write_k_rot=(need_union_kv and not use_mega_p),
+            emit_q_int8=(2 if use_mega_p else 0),
+            q_int8_out=(q_bufs[0] if use_mega_p else None),
+            q_scale_out=(q_bufs[1] if use_mega_p else None),
         )
         if not wrote_c8:
             q_f, k_f, v_f, g_f = self._project_qkv_gate(qkv.contiguous(), positions)
@@ -2464,26 +2476,43 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.impl.do_kv_cache_update(self, k_rot, v_cur, self.kv_cache, main_metadata.slot_mapping)
 
         output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
-        fuse_gate = is_qsa_gate_fused_enabled()
-        if fuse_gate:
-            set_qsa_gate_ctx(gate)
-        try:
-            impl: Any = self.impl
+        handled_mega_p = False
+        gate_done = False
+        if use_mega_p and wrote_c8 and q_bufs is not None:
+            compact_idx = _compact_qsa_indices(self, num_tokens)
             with attention_transfer_window():
-                impl.forward(
+                handled_mega_p, gate_done = try_mega_p_qsa_c8(
                     self,
-                    query,
+                    q_bufs[0],
+                    q_bufs[1],
                     self.kv_cache,
+                    compact_idx,
                     main_metadata,
+                    raw_metadata,
                     output,
-                    token_to_req=raw_metadata.token_to_req,
-                    logical_positions=raw_metadata.logical_positions,
-                    seq_lens=raw_metadata.seq_lens,
-                    current_kv=(k_rot, v_cur) if (k_rot is not None and v_cur is not None) else None,
-                    dcp_topk=None,
+                    gate,
                 )
-        finally:
-            gate_done = pop_qsa_gate_done() if fuse_gate else False
+        if not handled_mega_p:
+            fuse_gate = is_qsa_gate_fused_enabled()
+            if fuse_gate:
+                set_qsa_gate_ctx(gate)
+            try:
+                impl: Any = self.impl
+                with attention_transfer_window():
+                    impl.forward(
+                        self,
+                        query,
+                        self.kv_cache,
+                        main_metadata,
+                        output,
+                        token_to_req=raw_metadata.token_to_req,
+                        logical_positions=raw_metadata.logical_positions,
+                        seq_lens=raw_metadata.seq_lens,
+                        current_kv=(k_rot, v_cur) if (k_rot is not None and v_cur is not None) else None,
+                        dcp_topk=None,
+                    )
+            finally:
+                gate_done = pop_qsa_gate_done() if fuse_gate else False
 
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
         flat_output = output.view(rows, -1)
@@ -2504,11 +2533,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> torch.Tensor | None:
         """Wave-5 + HiSparse V2.4 Decode path: QLI + early(Resolve+Gather on aux stream) BEFORE qkv_proj + PreWrite-NZ!"""
         from .mega_kernels import (
+            can_use_mega_p_qsa,
             clear_qli_prepped_query,
+            get_mega_p_qsa_q_buffers,
             is_qsa_gate_fused_enabled,
             pop_qsa_gate_done,
             set_qli_prepped_query,
             set_qsa_gate_ctx,
+            try_mega_p_qsa_c8,
             try_mega_qli_preprep,
             try_mega_qsa_prewrite_qkv,
         )
@@ -2585,6 +2617,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # overlaps 100% with aux gather_stream (AIV/Host-UVA s38_resolve + s38_gather)!
         qkv, _ = self.qkv_proj(proj_in)
         need_union_kv = getattr(main_metadata, "qsa_request_plan", None) is not None
+        q_bufs = (
+            get_mega_p_qsa_q_buffers(qkv.device, num_tokens)
+            if (need_union_kv and can_use_mega_p_qsa(self, main_metadata, raw_metadata, self.kv_cache, num_tokens))
+            else None
+        )
+        use_mega_p = q_bufs is not None
         query = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
         gate = qkv.new_empty((rows, self.num_heads * self.head_dim))
         wrote_c8, k_rot, v_cur = try_mega_qsa_prewrite_qkv(
@@ -2595,7 +2633,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             query,
             gate[:num_tokens],
             self.kv_cache,
-            write_k_rot=need_union_kv,
+            write_k_rot=(need_union_kv and not use_mega_p),
+            emit_q_int8=(2 if use_mega_p else 0),
+            q_int8_out=(q_bufs[0] if use_mega_p else None),
+            q_scale_out=(q_bufs[1] if use_mega_p else None),
         )
         if not wrote_c8:
             q_f, k_f, v_f, g_f = self._project_qkv_gate(qkv.contiguous(), positions)
@@ -2610,26 +2651,43 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         # Step 5: impl.forward -> dqsa_r036 -> hs42.attn (wait_event + small45 dqa_decode)
         output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
-        fuse_gate = is_qsa_gate_fused_enabled()
-        if fuse_gate:
-            set_qsa_gate_ctx(gate)
-        try:
-            impl: Any = self.impl
+        handled_mega_p = False
+        gate_done = False
+        if use_mega_p and wrote_c8 and q_bufs is not None:
+            compact_idx = _compact_qsa_indices(self, num_tokens)
             with attention_transfer_window():
-                impl.forward(
+                handled_mega_p, gate_done = try_mega_p_qsa_c8(
                     self,
-                    query,
+                    q_bufs[0],
+                    q_bufs[1],
                     self.kv_cache,
+                    compact_idx,
                     main_metadata,
+                    raw_metadata,
                     output,
-                    token_to_req=raw_metadata.token_to_req,
-                    logical_positions=raw_metadata.logical_positions,
-                    seq_lens=raw_metadata.seq_lens,
-                    current_kv=(k_rot, v_cur) if (k_rot is not None and v_cur is not None) else None,
-                    dcp_topk=None,
+                    gate,
                 )
-        finally:
-            gate_done = pop_qsa_gate_done() if fuse_gate else False
+        if not handled_mega_p:
+            fuse_gate = is_qsa_gate_fused_enabled()
+            if fuse_gate:
+                set_qsa_gate_ctx(gate)
+            try:
+                impl: Any = self.impl
+                with attention_transfer_window():
+                    impl.forward(
+                        self,
+                        query,
+                        self.kv_cache,
+                        main_metadata,
+                        output,
+                        token_to_req=raw_metadata.token_to_req,
+                        logical_positions=raw_metadata.logical_positions,
+                        seq_lens=raw_metadata.seq_lens,
+                        current_kv=(k_rot, v_cur) if (k_rot is not None and v_cur is not None) else None,
+                        dcp_topk=None,
+                    )
+            finally:
+                gate_done = pop_qsa_gate_done() if fuse_gate else False
 
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
         flat_output = output.view(rows, -1)

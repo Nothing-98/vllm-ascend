@@ -1006,13 +1006,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = None
 
         if mixed_qkv_spec is not None:
+            from vllm_ascend.models.qwen4_exp.mega_kernels import is_gdn_decode_enabled
+            _w9_allow_strided_verify = use_recoverssm and is_gdn_decode_enabled() and attn_metadata.num_prefills == 0
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
                 self.key_dim // self.tp_size,
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang,
+                allow_strided=fuse_recurrent or use_tilelang or _w9_allow_strided_verify,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1101,7 +1103,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 assert value_spec is not None
                 from vllm_ascend.models.qwen4_exp.mega_kernels import try_gdn_verify_v2
                 _mv_res = None
-                if not is_mixed_batch and norm_scatter_out is None:
+                if attn_metadata.num_prefills == 0 and norm_scatter_out is None:
                     _mv_res = try_gdn_verify_v2(
                         self.A_log, a_spec, b_spec, self.dt_bias,
                         query_spec, key_spec, value_spec,
@@ -1122,16 +1124,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
                 else:
                     # With gated normalization, the final buffer must not alias its input.
-                    if use_tilelang and not is_mixed_batch and z is None:
+                    if use_tilelang and attn_metadata.num_prefills == 0 and z is None:
                         verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
                     core_attn_out_spec = gdn_recoverssm_verify(
                         self.A_log,
                         a_spec,
                         b_spec,
                         self.dt_bias,
-                        query_spec,
-                        key_spec,
-                        value_spec,
+                        query_spec if (use_tilelang or query_spec.is_contiguous()) else query_spec.contiguous(),
+                        key_spec if (use_tilelang or key_spec.is_contiguous()) else key_spec.contiguous(),
+                        value_spec if (use_tilelang or value_spec.is_contiguous()) else value_spec.contiguous(),
                         checkpoint_state=ssm_state,
                         replay_cache=self_kv_cache[2],
                         query_start_loc=spec_causal_conv1d_meta.query_start_loc,

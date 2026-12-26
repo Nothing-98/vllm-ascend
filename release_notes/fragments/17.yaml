@@ -1,0 +1,7 @@
+pr: 17
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B on Ascend A3 can use fused sparse attention for prefill and strided GDN verification for decode.
+      In the four-die C104, 16K decode workload, time per output token fell from 19.7 to 18.8 ms.
+      At 128K and C80 it remained above the 20 ms target at 20.4 ms.

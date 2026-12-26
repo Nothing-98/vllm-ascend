@@ -136,7 +136,8 @@ class Live:
         assert cache.shape[1:]==(32,1,132) and tbl.size(1)<=PAGES
         # The first subpage is never released. Its physical id moves with the request.
         assert cache.stride(0)==4224 and cache.element_size()==1 and tbl.stride(1)==1 and tbl.dtype==torch.int32
-        lengths=meta.seq_lens.to(torch.int32).contiguous()
+        from vllm_ascend import w9_step as w9
+        lengths=w9.meta(meta.seq_lens)
         pages=torch.empty_like(tbl,memory_format=torch.contiguous_format)
         ptr=(C.c_void_p*6)(*(z.data_ptr() for z in (cache,side,tbl,lengths,self.slot,pages)))
         if tbl.size(0):self.lib.tail(N.current_stream().npu_stream,ptr,tbl.size(0),tbl.size(1),tbl.stride(0),cache.size(0))
@@ -177,7 +178,9 @@ class Live:
         b=t//g
         if g==4 and lens.numel()<b:return
         e=self.eng[self.main[addr][-1]]
-        refs=[z.to(torch.int32).contiguous() for z in (ids,meta.block_table[:lens.numel()],side.token_to_req[:t],side.logical_positions[:t],lens)]
+        from vllm_ascend import w9_step as w9
+        refs=[ids.to(torch.int32).contiguous(), w9.meta(meta.block_table[:lens.numel()]),
+              w9.meta(side.token_to_req[:t]), w9.meta(side.logical_positions[:t]), w9.meta(lens)]
         ids,bt,req,pos,lens=refs
         assert req.numel()>=t and pos.numel()>=t
         p=(C.c_void_p*12)(*(z.data_ptr() for z in (ids,e.state,e.ids,e.plan,e.count)),e.pool.ptr,e.hot.data_ptr(),self.hot.data_ptr(),bt.data_ptr(),req.data_ptr(),pos.data_ptr(),lens.data_ptr())

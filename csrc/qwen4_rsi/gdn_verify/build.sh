@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
-# Build the archived A3 kernels inside an r369 environment with CANN loaded.
 set -eo pipefail
-cd "$(dirname "$0")"
-CANN=${ASCEND_HOME_PATH:?source CANN set_env.sh first}
-ROOT=${VLLM_ASCEND_W7_BUILD_DIR:-/workspace/build_w7}
-[[ $ROOT == /* ]] || { echo "Use an absolute build directory" >&2; exit 2; }
+source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
+CANN=$(ls -d /usr/local/Ascend/cann-9.3*/aarch64-linux | head -n 1)
 PYINC=$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
-TORCH=$(python3 -c 'import torch,os; print(os.path.dirname(torch.__file__))')
-NPU=$(python3 -c 'import torch_npu,os; print(os.path.dirname(torch_npu.__file__))')
-kernel() {
-    local arch=$1 src=$2 name=$3
-    shift 3
-    mkdir -p "$B"
-    bisheng --cce-aicore-arch="$arch" -x cce -O3 -std=c++17 -shared -fPIC \
-        -I"$CANN/include" -I"$CANN/include/ascendc/basic_api" \
-        -I"$CANN/include/ascendc/basic_api/interface" -I"$CANN/include/ascendc/basic_api/impl" \
-        -I"$CANN/include/ascendc/highlevel_api" -I"$CANN/tikcpp/tikcfw" \
-        -I"$CANN/tikcpp/tikcfw/interface" -I"$CANN/tikcpp/tikcfw/impl" \
-        -L"$CANN/lib64" -lruntime -lascendcl "$@" "$src.cpp" -o "$B/lib$name.so"
-}
-bind_ext() {
-    local mod=$1 src=$2
-    shift 2
-    g++ -O3 -std=c++17 -shared -fPIC -D_GLIBCXX_USE_CXX11_ABI=1 \
-        -DTORCH_EXTENSION_NAME="$mod" -I"$PYINC" -I"$TORCH/include" \
-        -I"$TORCH/include/torch/csrc/api/include" -I"$NPU/include" -I"$CANN/include" \
-        "$src.cpp" -L"$TORCH/lib" -L"$NPU/lib" -L"$B" \
-        -Wl,-rpath,"$B" -Wl,-rpath,"$TORCH/lib" -Wl,-rpath,"$NPU/lib" \
-        "$@" -ltorch -ltorch_python -ltorch_npu -lc10 -o "$B/$mod.so"
-}
-B="$ROOT/gdn_verify"
-kernel dav-c220 gdn_mega_verify gdn_verify
-bind_ext gdn_verify_ext gdn_mega_verify_bind -lgdn_verify
+TORCH_DIR=$(python3 -c 'import torch, os; print(os.path.dirname(torch.__file__))')
+NPU_DIR=$(python3 -c 'import torch_npu, os; print(os.path.dirname(torch_npu.__file__))')
+
+# Build Mega-GDN-Verify V3.1 (Native Strided + Lazy Commit)
+SRC2="$(cd "$(dirname "$0")" && pwd)"
+OUT2="${VLLM_ASCEND_W9_BUILD_DIR:-/workspace/build_w9}/gdn_verify"
+mkdir -p "$OUT2"
+bisheng --npu-arch=dav-2201 -x asc -O3 -std=c++17 -shared -fPIC \
+  -I"$CANN/include" \
+  -I"$CANN/include/ascendc/basic_api" \
+  -I"$CANN/include/ascendc/basic_api/interface" \
+  -I"$CANN/include/ascendc/basic_api/impl" \
+  -I"$CANN/include/ascendc/highlevel_api" \
+  -I"$CANN/tikcpp/tikcfw" \
+  -I"$CANN/tikcpp/tikcfw/interface" \
+  -I"$CANN/tikcpp/tikcfw/impl" \
+  "$SRC2/gdn_mega_verify.cpp" -o "$OUT2/libgdn_mega_verify_kernel.so" \
+  -L"$CANN/lib64" -lruntime -lascendcl
+
+g++ -O3 -std=c++17 -shared -fPIC -D_GLIBCXX_USE_CXX11_ABI=1 \
+  -DTORCH_EXTENSION_NAME=gdn_verify_ext \
+  -I"$PYINC" -I"$TORCH_DIR/include" -I"$TORCH_DIR/include/torch/csrc/api/include" \
+  -I"$NPU_DIR/include" -I"$CANN/include" \
+  "$SRC2/gdn_mega_verify_bind.cpp" \
+  -L"$TORCH_DIR/lib" -L"$NPU_DIR/lib" -L"$OUT2" \
+  -Wl,-rpath,"$OUT2" -Wl,-rpath,"$TORCH_DIR/lib" -Wl,-rpath,"$NPU_DIR/lib" \
+  -lgdn_mega_verify_kernel -ltorch -ltorch_python -ltorch_npu -lc10 \
+  -o "$OUT2/gdn_verify_ext.so"
+echo "[BUILD_GDN_VERIFY_V31] OK"

@@ -3,6 +3,7 @@ import os
 import ctypes as c
 from pathlib import Path
 import torch
+from vllm_ascend import w9_step as w9
 
 _DRAFT = os.environ.get("VLLM_ASCEND_DQSA_DRAFT", "0") == "1"
 _BT_PAD_FC_REF = None
@@ -52,7 +53,9 @@ def run(q, ids, bt, req, pos, lens, groups, k, v, ks, vs, out, gate, fused, ws, 
     if any(n not in ws or ws[n].numel()<size or not ws[n].is_contiguous()
            or ws[n].device != q.device for n,size in sizes.items()):
         return False
-    if bt.size(1)%8 and not (os.getenv("S42") == "1" and hs42.live is not None):
+    if w9.ENABLED and bt.size(1)%8 and not (os.getenv("S42") == "1" and hs42.live is not None):
+        bt = w9.meta(bt, pad=True)
+    elif bt.size(1)%8 and not (os.getenv("S42") == "1" and hs42.live is not None):
         try:
             from vllm.forward_context import get_forward_context
             fc_obj = get_forward_context()

@@ -4,21 +4,22 @@
 namespace {
 constexpr int32_t kHidden = 2048;
 constexpr int32_t kTopK = 8;
-constexpr int32_t kBatch = 64;  // 64 tokens per metadata chunk (2KB indices + 1KB bf16 probs)
+constexpr int32_t kBatch = 64;  // 64 tokens per metadata chunk (2KB indices + 2KB fp32 probs)
 }  // namespace
 
 // ============================================================================
-// FusedMoeUnpermute: 48-Core Double-Buffered MTE2-Burst FP32 Weighted Gather-Reduce
-// Replaces torch_npu.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)
-// Supports H=2048, K=8, BF16 permuted_tokens & BF16 probs, arbitrary T (1..16384+)
+// FusedMoeUnpermute V2: 48-Core Double-Buffered MTE2-Burst FP32 Weighted Gather-Reduce
+// Wave-9 Upgrade: Native FP32 topk_weights direct read (probs_is_fp32=1) -> ZERO MoE Cast!
+// Backward-compatible with BF16 probs (probs_is_fp32=0).
 // ============================================================================
 extern "C" __global__ __aicore__ void fused_moe_unpermute_kernel(
     __gm__ bfloat16_t* permuted_tokens,  // [M, 2048] BF16
     __gm__ int32_t* sorted_indices,      // [T * 8] int32 (row-major [T, 8])
-    __gm__ bfloat16_t* probs,            // [T, 8] BF16
+    __gm__ uint8_t* probs_raw,           // [T, 8] FP32 or BF16
     __gm__ bfloat16_t* out,              // [T, 2048] BF16
     int32_t T,
-    int32_t M)
+    int32_t M,
+    int32_t probs_is_fp32)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C220_VEC__
@@ -32,7 +33,6 @@ extern "C" __global__ __aicore__ void fused_moe_unpermute_kernel(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_buf;
-    // 100 KB UB arena (fits comfortably in 192 KB UB)
     pipe.InitBuffer(ub_buf, 100 * 1024);
 
     auto rows_buf0  = ub_buf.GetWithOffset<bfloat16_t>(kTopK * kHidden, 0);        // 0..32768
@@ -45,11 +45,13 @@ extern "C" __global__ __aicore__ void fused_moe_unpermute_kernel(
     auto prob_bf16  = ub_buf.GetWithOffset<bfloat16_t>(kBatch * kTopK, 92160);     // 92160..93184 (1KB)
     auto prob_f32   = ub_buf.GetWithOffset<float>(kBatch * kTopK, 93184);          // 93184..95232 (2KB)
 
-    AscendC::GlobalTensor<bfloat16_t> gm_perm, gm_prob, gm_out;
+    AscendC::GlobalTensor<bfloat16_t> gm_perm, gm_prob_bf16, gm_out;
+    AscendC::GlobalTensor<float> gm_prob_f32;
     AscendC::GlobalTensor<int32_t> gm_idx;
     gm_perm.SetGlobalBuffer(permuted_tokens, static_cast<uint32_t>(M * kHidden));
     gm_idx.SetGlobalBuffer(sorted_indices, static_cast<uint32_t>(T * kTopK));
-    gm_prob.SetGlobalBuffer(probs, static_cast<uint32_t>(T * kTopK));
+    gm_prob_bf16.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(probs_raw), static_cast<uint32_t>(T * kTopK));
+    gm_prob_f32.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(probs_raw), static_cast<uint32_t>(T * kTopK));
     gm_out.SetGlobalBuffer(out, static_cast<uint32_t>(T * kHidden));
 
     int32_t ev_mte2_v[2] = {EVENT_ID0, EVENT_ID1};
@@ -61,20 +63,25 @@ extern "C" __global__ __aicore__ void fused_moe_unpermute_kernel(
 
     for (int32_t tb = t_start; tb < t_end; tb += kBatch) {
         const int32_t nb = (tb + kBatch <= t_end) ? kBatch : (t_end - tb);
-        // Align prob_bf16 count up to 16 elems (32B) for DataCopy!
-        // Since nb * 8 * 2B = nb * 16B, if nb is odd we load (nb+1)*8 elems (safe unless tb+nb==T & T odd -> use DataCopyPad!)
         const uint32_t idx_elems = static_cast<uint32_t>(nb * kTopK);  // nb * 32B -> always 32B aligned!
         AscendC::DataCopy(idx_ub, gm_idx[tb * kTopK], idx_elems);
-        AscendC::DataCopyExtParams prob_pad{1, static_cast<uint32_t>(nb * kTopK * sizeof(bfloat16_t)), 0, 0, 0};
-        AscendC::DataCopyPadExtParams<bfloat16_t> prob_pad_in{false, 0, 0, static_cast<bfloat16_t>(0)};
-        AscendC::DataCopyPad(prob_bf16, gm_prob[tb * kTopK], prob_pad, prob_pad_in);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-        AscendC::Cast(prob_f32, prob_bf16, AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(nb * kTopK));
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+        if (probs_is_fp32 != 0) {
+            // Direct 32B-aligned FP32 DataCopy into prob_f32 — ZERO Cast, ZERO DataCopyPad!
+            AscendC::DataCopy(prob_f32, gm_prob_f32[tb * kTopK], idx_elems);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+        } else {
+            AscendC::DataCopyExtParams prob_pad{1, static_cast<uint32_t>(nb * kTopK * sizeof(bfloat16_t)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<bfloat16_t> prob_pad_in{false, 0, 0, static_cast<bfloat16_t>(0)};
+            AscendC::DataCopyPad(prob_bf16, gm_prob_bf16[tb * kTopK], prob_pad, prob_pad_in);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+            AscendC::Cast(prob_f32, prob_bf16, AscendC::RoundMode::CAST_NONE, idx_elems);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+        }
 
         int32_t hit_rows[2][kTopK];
         float   hit_wts[2][kTopK];
@@ -187,6 +194,7 @@ extern "C" void launch_fused_moe_unpermute(
     void* out,
     int32_t T,
     int32_t M,
+    int32_t probs_is_fp32,
     int32_t nblk,
     void* stream)
 {
@@ -194,7 +202,7 @@ extern "C" void launch_fused_moe_unpermute(
     fused_moe_unpermute_kernel<<<blk, nullptr, stream>>>(
         reinterpret_cast<__gm__ bfloat16_t*>(reinterpret_cast<uintptr_t>(permuted_tokens)),
         reinterpret_cast<__gm__ int32_t*>(reinterpret_cast<uintptr_t>(sorted_indices)),
-        reinterpret_cast<__gm__ bfloat16_t*>(reinterpret_cast<uintptr_t>(probs)),
+        reinterpret_cast<__gm__ uint8_t*>(reinterpret_cast<uintptr_t>(probs)),
         reinterpret_cast<__gm__ bfloat16_t*>(reinterpret_cast<uintptr_t>(out)),
-        T, M);
+        T, M, probs_is_fp32);
 }

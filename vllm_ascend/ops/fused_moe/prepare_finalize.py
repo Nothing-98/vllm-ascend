@@ -17,6 +17,7 @@
 from abc import ABC, abstractmethod
 
 import torch
+from vllm_ascend import w9_step as w9
 import torch.distributed as dist
 import torch.nn as nn
 import torch_npu
@@ -524,7 +525,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     ) -> MoEPrepareOutput:
         pertoken_scale = None
         if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            hidden_states, pertoken_scale = w9.projection(hidden_states, torch.int8) if w9.HQ else torch_npu.npu_dynamic_quant(hidden_states)
         elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
@@ -605,7 +606,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             # LoRA needs the original floating-point activations.
             if self.lora_context is None and hidden_states.shape[0] > 0:
                 if quant_type == QuantType.W8A8:
-                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+                    hidden_states, pertoken_scale = w9.projection(hidden_states, torch.int8) if w9.HQ else torch_npu.npu_dynamic_quant(hidden_states)
                 elif quant_type == QuantType.W8A8MXFP:
                     # Match both A5 dispatch paths: fused init_routing (quant_mode=3)
                     # and the explicit CEIL quantizer used for MiniMax.
