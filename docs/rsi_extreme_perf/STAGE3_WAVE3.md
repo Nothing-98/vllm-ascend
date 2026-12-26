@@ -18,10 +18,22 @@ P 为输入吞吐，D 为 AISBench 输出吞吐，单位 tok/s。D 目标输出 
 
 |场景|请求并发|吞吐 / TPOT|工作台|
 |---|---:|---:|---|
-|P16|4|30054.6|待双秩验收|
-|P128|4|27317.9|待双秩验收|
-|P128_PC90|4|231768.6|待双秩验收|
-|D16|88|4601.7 / 19.2|待双秩验收|
-|D128|48|3273.4 / 15.4|待双秩验收|
+|P16|4|30054.6|[PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=4218b73b-11d8-4189-a444-672cbd4cb6a6&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=1f2d6608-f5f8-4ef6-99f1-d0ad21d37990&aggregationMode=layer&executionScope=main)|
+|P128|4|27317.9|[PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=78f999a6-2a72-4892-bc27-90351327c0fa&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=ee7e0179-091c-4232-83cc-5ad21b8aae0b&aggregationMode=layer&executionScope=main)|
+|P128_PC90|4|231768.6|[PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=df6d9f33-3f6e-48b8-9cc5-7f7cc0f3401e&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=a032a335-79a6-427d-9ed8-cc4af5dc0180&aggregationMode=layer&executionScope=main)|
+|D16|88|4601.7 / 19.2|[DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2b45aed8-cdaa-4c47-b851-e697b1bfadb5&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=fca465f1-7b3e-4121-8c85-882345c5558e&aggregationMode=layer&executionScope=main)|
+|D128|48|3273.4 / 15.4|[DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=0778063f-6112-46a4-aebc-c911ebf4b49c&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=d5093563-7c20-4b30-bb4a-3b2137ab8d3b&aggregationMode=layer&executionScope=main)|
 
 GPQA Diamond 198 为 85.35%。性能窗使用 greedy。GPQA 使用全采样，关闭 greedy 快路。不能将这两个模式的精度等同。
+
+## R013 独立复采窗口
+
+下表单列本次采集所对应的独立压测，单位 tok/s。P 用输入吞吐，D 用输出吞吐。P 前两档使用独立输入，正式窗和采集窗命中率均须低于 5%。采集窗单列 P 命中或 D 开始、中段、结束的实际并发。
+
+|场景|请求 C|AISBench|ServerSteady|时延|正式 P 命中|采集窗|MTP 采信|
+|---|---:|---:|---:|---|---:|---|---:|
+|S1_P16_C4|4|17070.3|—|TTFT 3663.3 ms|0.0%|0.0%|—|
+|S2_P128_C4|4|25088.1|—|TTFT 17116.4 ms|0.0%|0.0%|—|
+|S3_P128_PC90_C4|4|191908.3|—|TTFT 2519.4 ms|89.65%|89.65%|—|
+|S4_D16|88|3589.8|4364.4|TPOT 19.2 ms|98.44%|采集并发88/88/88|65.77%|
+|S5_D128|48|2254.9|2874.2|TPOT 15.7 ms|99.32%|采集并发47/47/47|67.63%|
