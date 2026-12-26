@@ -546,10 +546,29 @@ def prepare_union_pages(
         request_page_limit,
         superset_page_budget_ok=superset_page_budget_ok,
     )
+    superset_cols = min(request_page_limit, table.shape[1]) if request_page_limit else table.shape[1]
+    if active_table_cols > 0:
+        superset_cols = min(superset_cols, active_table_cols)
+    history_cols = min(active_table_cols, table.shape[1]) if active_table_cols else table.shape[1]
+    from vllm_ascend.models.qwen4_exp.mega_kernels import try_fast_prepare_union_pages
+
+    fast_res = try_fast_prepare_union_pages(
+        num_pages,
+        slots,
+        indices,
+        positions,
+        lengths,
+        requests,
+        table,
+        use_request_superset,
+        superset_cols,
+        history_lengths,
+        history_cols,
+    )
+    if fast_res is not None:
+        return fast_res
     if use_request_superset:
-        cols = min(request_page_limit, table.shape[1]) if request_page_limit else table.shape[1]
-        if active_table_cols > 0:
-            cols = min(cols, active_table_cols)
+        cols = superset_cols
         used = _request_page_mask(num_pages, table, lengths, cols)
     else:
         used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)

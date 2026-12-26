@@ -337,6 +337,8 @@ def qsa_int8_c8_attention(
         reuse_selection=reuse_selection,
     ):
         return output
+    if _os42.getenv("S42") == "1":
+        hs42.fallback(num_tokens, max_q)
     return qsa_gbsa_attention(
         query,
         key_cache,
@@ -369,3 +371,7 @@ __all__ = [
     "qsa_int8_c8_attention",
     "resolve_qsa_kv_layout",
 ]
+
+import os as _os42
+if _os42.getenv("S42") == "1":
+    import s42_live as hs42

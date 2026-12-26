@@ -84,6 +84,11 @@ def qli_padded_query_heads(heads: int) -> int:
 
 def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize Q and prepare the 4/8/16/32/64-head layout consumed by QLI v2."""
+    from vllm_ascend.models.qwen4_exp.mega_kernels import pop_qli_prepped_query, try_qli_prep
+
+    prepped = pop_qli_prepped_query(query)
+    if prepped is not None:
+        return prepped
     tokens, heads, dim = query.shape
     padded_heads = qli_padded_query_heads(heads)
     shape = (tokens, padded_heads)
@@ -92,7 +97,6 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     weights = torch.empty_like(padded_scales)
     if tokens == 0:
         return padded_codes, padded_scales, weights
-    from vllm_ascend.models.qwen4_exp.mega_kernels import try_qli_prep
     if try_qli_prep(query, padded_codes, padded_scales, weights, float(INT8_C8_QUANT_MAX), float(INT8_C8_SCALE_MIN)):
         return padded_codes, padded_scales, weights
     weight = 1.0 / math.sqrt(dim)

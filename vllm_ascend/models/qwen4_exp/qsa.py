@@ -2260,10 +2260,321 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mapper = WeightsMapper(orig_to_new_stacked={"indexer.index_qk_proj.": ("qkv_proj.", 3)})
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
+    def _forward_int8_c8_wave5(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        qkv: torch.Tensor,
+        idx_qk: torch.Tensor,
+    ) -> torch.Tensor | None:
+        from .mega_kernels import (
+            clear_qli_prepped_query,
+            is_qsa_gate_fused_enabled,
+            pop_qsa_gate_done,
+            set_qli_prepped_query,
+            set_qsa_gate_ctx,
+            try_mega_qli_preprep,
+            try_mega_qsa_prewrite_qkv,
+        )
+
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return None
+        main_metadata = metadata.get(self.layer_name)
+        raw_metadata = metadata.get(self.indexer.raw_key_cache.prefix)
+        cmp_metadata = metadata.get(self.indexer.compressed_key_cache.prefix)
+        if main_metadata is None or raw_metadata is None or cmp_metadata is None:
+            return None
+        if (
+            self.hisparse_cache is not None
+            or getattr(main_metadata, "qsa_dcp_batches", None) is not None
+            or getattr(raw_metadata, "pcp_context", None) is not None
+            or getattr(self, "q_rot", None) is not None
+            or not _qsa_cache_is_bound(self.kv_cache)
+        ):
+            return None
+
+        wait_for_kv_layer_from_connector(self.layer_name)
+        num_tokens = int(main_metadata.num_actual_tokens)
+        rows = int(hidden_states.shape[0])
+        if num_tokens <= 0 or num_tokens > rows:
+            return None
+
+        need_union_kv = getattr(main_metadata, "qsa_request_plan", None) is not None
+        query = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
+        gate = qkv.new_empty((rows, self.num_heads * self.head_dim))
+        wrote_c8, k_rot, v_cur = try_mega_qsa_prewrite_qkv(
+            self,
+            qkv[:num_tokens],
+            positions,
+            main_metadata.slot_mapping,
+            query,
+            gate[:num_tokens],
+            self.kv_cache,
+            write_k_rot=need_union_kv,
+        )
+        if not wrote_c8:
+            q_f, k_f, v_f, g_f = self._project_qkv_gate(qkv.contiguous(), positions)
+            query = q_f.view(-1, self.num_heads, self.head_dim)[:num_tokens]
+            k_rot = k_f.view(-1, self.num_kv_heads, self.head_dim)
+            v_cur = v_f.view(-1, self.num_kv_heads, self.head_dim)
+            assert g_f is not None
+            gate = g_f.view(rows, -1)
+        elif rows > num_tokens:
+            gate[num_tokens:].zero_()
+
+        idx_stride0 = int(idx_qk.stride(0))
+        idx_q_raw = idx_qk[:num_tokens, :512].as_strided((num_tokens, 4, 128), (idx_stride0, 128, 1))
+        idx_k_raw = idx_qk[:num_tokens, 512:640].as_strided((num_tokens, 1, 128), (idx_stride0, 128, 1))
+        do_q = not self.indexer.skip_topk
+        qli_ok, q_codes, q_scales, q_weights = try_mega_qli_preprep(
+            self.indexer,
+            idx_q_raw,
+            idx_k_raw,
+            positions,
+            raw_metadata,
+            cmp_metadata,
+            q_already_normed=False,
+            do_q=do_q,
+        )
+        selected = self.topk_indices_buffer[:num_tokens]
+        if qli_ok:
+            if do_q:
+                assert q_codes is not None and q_scales is not None and q_weights is not None
+                set_qli_prepped_query(idx_q_raw, q_codes, q_scales, q_weights)
+                try:
+                    selected = self.indexer._select(idx_q_raw, cmp_metadata, selected)
+                finally:
+                    clear_qli_prepped_query()
+        else:
+            iq, ik = self.indexer.prepare_projected_qk(idx_qk[:num_tokens].contiguous(), positions)
+            self.indexer._update_and_compress(ik, positions, raw_metadata, cmp_metadata)
+            if do_q:
+                selected = self.indexer._select(iq, cmp_metadata, selected)
+
+        if not wrote_c8:
+            assert k_rot is not None and v_cur is not None
+            self.impl.do_kv_cache_update(self, k_rot, v_cur, self.kv_cache, main_metadata.slot_mapping)
+
+        output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
+        fuse_gate = is_qsa_gate_fused_enabled()
+        if fuse_gate:
+            set_qsa_gate_ctx(gate)
+        try:
+            impl: Any = self.impl
+            with attention_transfer_window():
+                impl.forward(
+                    self,
+                    query,
+                    self.kv_cache,
+                    main_metadata,
+                    output,
+                    token_to_req=raw_metadata.token_to_req,
+                    logical_positions=raw_metadata.logical_positions,
+                    seq_lens=raw_metadata.seq_lens,
+                    current_kv=(k_rot, v_cur) if (k_rot is not None and v_cur is not None) else None,
+                    dcp_topk=None,
+                )
+        finally:
+            gate_done = pop_qsa_gate_done() if fuse_gate else False
+
+        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        flat_output = output.view(rows, -1)
+        if gate_done:
+            gated = flat_output
+        elif use_qsa_hotpath():
+            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(flat_output, gate.view(rows, -1), rows)
+            gated = flat_output
+        else:
+            gated = flat_output * torch.sigmoid(gate.view(rows, -1))
+        result, _ = self.o_proj(gated)
+        return result
+
+    def _forward_int8_c8_wave5_v24_overlap(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Wave-5 + HiSparse V2.4 Decode path: QLI + early(Resolve+Gather on aux stream) BEFORE qkv_proj + PreWrite-NZ!"""
+        from .mega_kernels import (
+            clear_qli_prepped_query,
+            is_qsa_gate_fused_enabled,
+            pop_qsa_gate_done,
+            set_qli_prepped_query,
+            set_qsa_gate_ctx,
+            try_mega_qli_preprep,
+            try_mega_qsa_prewrite_qkv,
+        )
+
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return None
+        main_metadata = metadata.get(self.layer_name)
+        raw_metadata = metadata.get(self.indexer.raw_key_cache.prefix)
+        cmp_metadata = metadata.get(self.indexer.compressed_key_cache.prefix)
+        if main_metadata is None or raw_metadata is None or cmp_metadata is None:
+            return None
+        if (
+            self.hisparse_cache is not None
+            or getattr(main_metadata, "qsa_dcp_batches", None) is not None
+            or getattr(raw_metadata, "pcp_context", None) is not None
+            or getattr(self, "q_rot", None) is not None
+            or not _qsa_cache_is_bound(self.kv_cache)
+        ):
+            return None
+
+        wait_for_kv_layer_from_connector(self.layer_name)
+        num_tokens = int(main_metadata.num_actual_tokens)
+        rows = int(hidden_states.shape[0])
+        if num_tokens <= 0 or num_tokens > rows:
+            return None
+
+        # Step 1: Shared dynamic quant ONCE for both index_qk_proj & qkv_proj
+        if can_share_qsa_quant_input(hidden_states) and can_reuse_qsa_dynamic_quant(
+            self.qkv_proj, self.indexer.index_qk_proj
+        ):
+            proj_in: Any = prepare_qsa_dynamic_quant(self.qkv_proj, hidden_states)
+        else:
+            proj_in = hidden_states
+
+        # Step 2 (FIRST): index_qk_proj -> Mega-QLI-PrePrep V2 -> QLI (_select)
+        idx_qk, _ = self.indexer.index_qk_proj(proj_in)
+        idx_stride0 = int(idx_qk.stride(0))
+        idx_q_raw = idx_qk[:num_tokens, :512].as_strided((num_tokens, 4, 128), (idx_stride0, 128, 1))
+        idx_k_raw = idx_qk[:num_tokens, 512:640].as_strided((num_tokens, 1, 128), (idx_stride0, 128, 1))
+        do_q = not self.indexer.skip_topk
+        qli_ok, q_codes, q_scales, q_weights = try_mega_qli_preprep(
+            self.indexer,
+            idx_q_raw,
+            idx_k_raw,
+            positions,
+            raw_metadata,
+            cmp_metadata,
+            q_already_normed=False,
+            do_q=do_q,
+        )
+        selected = self.topk_indices_buffer[:num_tokens]
+        if qli_ok:
+            if do_q:
+                assert q_codes is not None and q_scales is not None and q_weights is not None
+                set_qli_prepped_query(idx_q_raw, q_codes, q_scales, q_weights)
+                try:
+                    selected = self.indexer._select(idx_q_raw, cmp_metadata, selected)
+                finally:
+                    clear_qli_prepped_query()
+        else:
+            iq, ik = self.indexer.prepare_projected_qk(idx_qk[:num_tokens].contiguous(), positions)
+            self.indexer._update_and_compress(ik, positions, raw_metadata, cmp_metadata)
+            if do_q:
+                selected = self.indexer._select(iq, cmp_metadata, selected)
+
+        # Step 3 (OVERLAP LAUNCH): Trigger s38_resolve + s38_gather on aux gather_stream IMMEDIATELY!
+        if hs42.live is not None:
+            hs42.live.early(self, main_metadata, raw_metadata, _compact_qsa_indices(self, num_tokens))
+
+        # Step 4 (CONCURRENT ON MAIN STREAM): qkv_proj (AIC Cube) + Mega-QSA-PreWrite-NZ (4.8us)
+        # overlaps 100% with aux gather_stream (AIV/Host-UVA s38_resolve + s38_gather)!
+        qkv, _ = self.qkv_proj(proj_in)
+        need_union_kv = getattr(main_metadata, "qsa_request_plan", None) is not None
+        query = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
+        gate = qkv.new_empty((rows, self.num_heads * self.head_dim))
+        wrote_c8, k_rot, v_cur = try_mega_qsa_prewrite_qkv(
+            self,
+            qkv[:num_tokens],
+            positions,
+            main_metadata.slot_mapping,
+            query,
+            gate[:num_tokens],
+            self.kv_cache,
+            write_k_rot=need_union_kv,
+        )
+        if not wrote_c8:
+            q_f, k_f, v_f, g_f = self._project_qkv_gate(qkv.contiguous(), positions)
+            query = q_f.view(-1, self.num_heads, self.head_dim)[:num_tokens]
+            k_rot = k_f.view(-1, self.num_kv_heads, self.head_dim)
+            v_cur = v_f.view(-1, self.num_kv_heads, self.head_dim)
+            assert g_f is not None
+            gate = g_f.view(rows, -1)
+            self.impl.do_kv_cache_update(self, k_rot, v_cur, self.kv_cache, main_metadata.slot_mapping)
+        elif rows > num_tokens:
+            gate[num_tokens:].zero_()
+
+        # Step 5: impl.forward -> dqsa_r036 -> hs42.attn (wait_event + small45 dqa_decode)
+        output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
+        fuse_gate = is_qsa_gate_fused_enabled()
+        if fuse_gate:
+            set_qsa_gate_ctx(gate)
+        try:
+            impl: Any = self.impl
+            with attention_transfer_window():
+                impl.forward(
+                    self,
+                    query,
+                    self.kv_cache,
+                    main_metadata,
+                    output,
+                    token_to_req=raw_metadata.token_to_req,
+                    logical_positions=raw_metadata.logical_positions,
+                    seq_lens=raw_metadata.seq_lens,
+                    current_kv=(k_rot, v_cur) if (k_rot is not None and v_cur is not None) else None,
+                    dcp_topk=None,
+                )
+        finally:
+            gate_done = pop_qsa_gate_done() if fuse_gate else False
+
+        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        flat_output = output.view(rows, -1)
+        if gate_done:
+            gated = flat_output
+        elif use_qsa_hotpath():
+            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(flat_output, gate.view(rows, -1), rows)
+            gated = flat_output
+        else:
+            gated = flat_output * torch.sigmoid(gate.view(rows, -1))
+        result, _ = self.o_proj(gated)
+        return result
+
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if hasattr(self,"_wy") and self._fused_prepare_rope_eligible(positions) and len(hidden_states):
             from .wy.indexer import forward
             return forward(self,positions,hidden_states)
+        # Wave-5 Track-N INT8 C8 fast path (Decode & non-P18.5 Prefill):
+        # Fuses QKV/Gate split+RMSNorm+MRoPE+INT8 KV write (Mega-QSA-PreWrite-NZ)
+        # and Idx Q/K Norm+MRoPE+Compress+RawRing+Quant (Mega-QLI-PrePrep V2)!
+        if (
+            not self.fuse_indexer_projection
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and getattr(self.indexer, "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC
+            and self.hisparse_cache is None
+            and self.attn_output_gate
+            and not getattr(self, "is_mtp_qsa", False)
+            and hidden_states.device.type == "npu"
+            and len(hidden_states) > 0
+            and self._fused_prepare_rope_eligible(positions)
+        ):
+            from .mega_kernels import is_qli_preprep_enabled, is_qsa_prewrite_enabled
+
+            if is_qsa_prewrite_enabled() or is_qli_preprep_enabled():
+                if _os42.getenv("S42") == "1" and _os42.getenv("S46_V24_REORDER", "1") == "1":
+                    w5_out = self._forward_int8_c8_wave5_v24_overlap(positions, hidden_states)
+                    if w5_out is not None:
+                        return w5_out
+                if can_share_qsa_quant_input(hidden_states) and can_reuse_qsa_dynamic_quant(
+                    self.qkv_proj, self.indexer.index_qk_proj
+                ):
+                    prepared = prepare_qsa_dynamic_quant(self.qkv_proj, hidden_states)
+                    qkv, _ = self.qkv_proj(prepared)
+                    idx_qk, _ = self.indexer.index_qk_proj(prepared)
+                else:
+                    qkv, _ = self.qkv_proj(hidden_states)
+                    idx_qk, _ = self.indexer.index_qk_proj(hidden_states)
+                w5_out = self._forward_int8_c8_wave5(positions, hidden_states, qkv, idx_qk)
+                if w5_out is not None:
+                    return w5_out
         # A merged C8 layer no longer owns an independent index_qk_proj.
         # Keep the original fallback for all unmerged quantized layouts.
         if not self.fuse_indexer_projection and (
@@ -2336,6 +2647,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self._refresh_mxfp_v_scale(kv_resident=False)
         elif kv_format is QSAKVCacheFormat.INT8_C8:
             self.fa_v.process_weights_after_loading()
+            self._w5_inv_v_scale = (1.0 / self.fa_v.scale.detach().float()).contiguous()
             if __import__("os").getenv("VLLM_QWEN4_P185")=="1":
                 from .wy.indexer import bind
                 bind(self)
@@ -2820,6 +3132,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
             )[0]
+        if (not use_dcp and not hisparse and not can_fuse_main_store and not wrote_c8
+                and pcp_context is None and _os42.getenv("S42") == "1" and hs42.live is not None):
+            hs42.live.early(self, main_metadata, side_metadata, _compact_qsa_indices(self, main_metadata.num_actual_tokens))
         if selected.shape != (out_rows, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if rotated is not None:
@@ -2988,3 +3303,7 @@ direct_register_custom_op(
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
+
+import os as _os42
+if _os42.getenv("S42") == "1":
+    import s42_live as hs42

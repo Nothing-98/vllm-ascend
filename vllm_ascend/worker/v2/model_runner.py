@@ -434,6 +434,8 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and (lmhead_tp_enable() or s30head.enabled()) else None
         output = super().sample_tokens(grammar_output)
+        if _os42.getenv("S42") == "1":
+            output = hs42.finish(output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -573,6 +575,8 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            if _os42.getenv("S42") == "1":
+                self._s42cfg = kv_cache_config
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -789,6 +793,8 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
+        if _os42.getenv("S42") == "1" and not profile_only and hs42.live is None:
+            hs42.init(self, self._s42cfg)
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)
@@ -981,6 +987,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.max_num_tokens = global_tokens
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if _os42.getenv("S42") == "1":
+            hs42.update(self, scheduler_output)
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
         with defer_grouped_kv_cache_copies(
@@ -1954,3 +1962,7 @@ def early_num_computed_tokens_copy(model_runner):
         model_runner._copy_num_computed_tokens_to_cpu()
 
 from vllm_ascend.models.qwen4_exp.wy import head as s30head
+
+import os as _os42
+if _os42.getenv("S42") == "1":
+    import s42_live as hs42

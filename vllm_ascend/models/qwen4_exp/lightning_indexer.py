@@ -218,6 +218,8 @@ def _select_paged_tokens_int8_per_row(
     requests = attn_metadata.seq_lens.shape[0]
     lengths = attn_metadata.seq_lens[:requests]
     request_table = attn_metadata.block_table[:requests]
+    if _os42.getenv("S42") == "1":
+        compressed_key_cache, request_table = hs42.index(compressed_key_cache, attn_metadata)
     positions = attn_metadata.logical_positions[:rows]
     token_to_req = attn_metadata.token_to_req[:rows]
     key, key_scales = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
@@ -462,6 +464,8 @@ def qsa_select_paged_tokens_lightning_v2(
     requests = attn_metadata.seq_lens.shape[0]
     lengths = attn_metadata.seq_lens[:requests]
     block_table = attn_metadata.block_table
+    if _os42.getenv("S42") == "1":
+        compressed_key_cache, block_table = hs42.index(compressed_key_cache, attn_metadata)
     if read_block_table is not None and can_pair_mxfp4_indexer_pages(compressed_key_cache):
         keys, scales = compressed_key_cache
         states = 2 * _QLI_SMALL_PAGE_STATES
@@ -548,3 +552,7 @@ def qsa_select_paged_tokens_lightning_v2(
             source_row_map=main_source_row_map,
         )
     return out
+
+import os as _os42
+if _os42.getenv("S42") == "1":
+    import s42_live as hs42
