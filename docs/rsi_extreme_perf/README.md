@@ -14,6 +14,9 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 |[#13](https://github.com/Nothing-98/vllm-ascend/pull/13)|[W5 · GDN V6.2、QSA 预写与 HiSparse V2.6](STAGE5_WAVE5.md)|33595.7|29392.1|249352.7|C96 · 5171.0 / 19.8|C72 · 3553.4 / 19.9|86.87%|
 |[#14](https://github.com/Nothing-98/vllm-ascend/pull/14)|[W6 · Verify 融合 Sigmoid、同步 Commit 和 meta54](STAGE6_WAVE6.md)|同 W5|同 W5|同 W5|C104 · 5385.7 / 19.9|C72 · 3603.1 / 19.6|未重测|
 |[#15](https://github.com/Nothing-98/vllm-ascend/pull/15)|[W7 · Verify V3 延迟提交与共享池状态](STAGE7_WAVE7.md)|同 W5|同 W5|同 W5|C104 · 5236.2 / 19.7|C76 · 4041.7 / 19.8|未重测|
+|[#16](https://github.com/Nothing-98/vllm-ascend/pull/16)|[W8 · 56 块冷区、SK3 拆尾与共享池回归](STAGE8_WAVE8.md)|同 W5|同 W5|同 W5|C104 · 5396.1 / 19.7|C80 · 4245.2 / 20.7|88.89%|
+
+W7、W8 的服务端同期吞吐另列在各阶段文档。C80 窗口超过 20 ms，不能作为达标档。
 
 ### 基线
 
@@ -78,3 +81,11 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 - P128_PC90 · 待双秩验收
 - D16 · 待双秩验收
 - D128 · 待双秩验收
+
+### Wave-8
+
+- P16 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=0d548561-c0a4-4894-a213-cd3a224b1d54&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2f04241c-c2f1-460e-8d7e-b8f00697be8b&aggregationMode=layer&executionScope=main)
+- P128 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=231eb4fa-8d64-4a52-b947-f5852a7cf427&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=0a3fb3bd-71c3-4eab-9ca8-5cdc3b01156a&aggregationMode=layer&executionScope=main)
+- P128_PC90 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=9a2c2ed8-c4c8-4c7f-b91c-0fd2b8f2f0b8&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=d42128f1-e375-4209-b3f2-5aa3a597bfb9&aggregationMode=layer&executionScope=main)
+- D16 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=53f45a05-3ec0-4f60-9278-4136bf831897&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=7fb49f50-4136-4dfb-87a5-4ff0c9335692&aggregationMode=layer&executionScope=main)
+- D128 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=eceb35c2-0917-4db0-a419-6e4d3cfde3ae&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=9ed8df97-1cf1-42f3-b157-76bba8d83d61&aggregationMode=layer&executionScope=main)

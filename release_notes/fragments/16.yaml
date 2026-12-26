@@ -1,0 +1,5 @@
+pr: 16
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can use 56 cold blocks with split attention tails. The 80-request run exceeds 20 ms per output token.
