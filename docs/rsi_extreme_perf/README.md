@@ -76,8 +76,8 @@ W7、W8 的服务端同期吞吐另列在各阶段文档。C80 窗口超过 20 m
 
 ### Wave-7
 
-- P16 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=57e4a105-8381-4817-bcba-f239abfd62e1&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=e7228208-f3fb-4642-9256-409c35e3848f&aggregationMode=layer&executionScope=main)
-- P128 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=fe0bab6a-60d9-47b7-bb6b-95c67d450876&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2d2923bc-c27f-43b7-9713-e03c1bd91385&aggregationMode=layer&executionScope=main)
+- P16 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=eeba9ac2-3929-4c30-b356-9f6aa478fa84&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=a20e10f3-785f-4356-ac02-5b9ca64d0355&aggregationMode=layer&executionScope=main)
+- P128 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=38d90796-b0e6-498b-be50-b19c9187e297&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=632ed64c-38e5-4c00-b229-838fd0d97b1d&aggregationMode=layer&executionScope=main)
 - P128_PC90 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=79c96ae0-1185-4f3a-8be6-b3c557574874&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=91bf1f43-1ca1-4bc1-b956-63c9ed8e68fc&aggregationMode=layer&executionScope=main)
 - D16 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=fc84d051-ad67-441a-8ef4-e3eca9e16bcf&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=9ad95780-93e7-4ca9-a165-53000d4bdf0d&aggregationMode=layer&executionScope=main)
 - D128 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=6a7076f6-5dca-4b70-8805-661a0e9e8a02&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=86b447e7-efbb-425e-bd28-d861971f08c9&aggregationMode=layer&executionScope=main)
