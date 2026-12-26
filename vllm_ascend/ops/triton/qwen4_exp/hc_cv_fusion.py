@@ -24,6 +24,7 @@ import sys
 from types import SimpleNamespace
 
 import torch
+from vllm_ascend import w9_step as w9
 from vllm.triton_utils import tl, triton
 
 from .hc import (
@@ -305,6 +306,13 @@ def up_gate_mix_mb(
         disable_auto_inject_block_sync=True,
     )
     return out
+
+
+def _gate_and_quant(y, w, out, cache):
+    q = torch.empty_like(out, dtype=torch.int8)
+    s = torch.empty(out.shape[0], device=out.device, dtype=torch.float32)
+    w9.gate_quant(y, w, out, q, s)
+    cache.project = (out, q, s)
 
 
 def up_gate_mix_stat128(
@@ -595,12 +603,16 @@ def decode_cv_run(
     norm_cv(x, b, i, scale, ar.y[:m], m_merge=m_merge)
     down_splitk8_24core(ar.y, down_nd, ar.partial, m, write_inj=write_inj)
     reduce8_act_2d(ar.partial, ar.a[:m], inj, m, write_inj=write_inj)
-    if m > 192:
+    if m > 256:
         up_gate_mix_mb(ar.a[:m], u_int32, ar.y[:m], ar.w_ring, out, lo=0, m=m, bm=128, bn_c=64)
     else:
         ut_use = ut_nz if (ut_nz is not None and ut_nz.numel() > 0 and (m <= 96 or ut_nd is None or ut_nd.numel() == 0)) else ut_nd
         torch.mm(ar.a[:m], ut_use, out=ar.w[:m])
-        gate_vec(ar.y[:m], ar.w[:m], out, lo=0, n=m)
+        cache = w9.current() if w9.HQ and m >= 72 else None
+        if cache is not None and out.dtype == torch.bfloat16 and out.is_contiguous():
+            _gate_and_quant(ar.y[:m], ar.w[:m], out, cache)
+        else:
+            gate_vec(ar.y[:m], ar.w[:m], out, lo=0, n=m)
     return x, out, (inj if write_inj else None)
 
 

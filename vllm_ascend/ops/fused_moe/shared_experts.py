@@ -20,6 +20,7 @@ from functools import wraps
 from typing import TypeAlias
 
 import torch
+from vllm_ascend import w9_step as w9
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
@@ -1125,7 +1126,7 @@ class AscendSharedExperts:
         """Prepare the selected Gate-Up path without running its matmul."""
         path = self._select_mlp_path()
         if path is SharedExpertMLPPath.A8_INT_FUSED:
-            return torch_npu.npu_dynamic_quant(hidden_states)
+            return w9.projection(hidden_states, torch.int8) if w9.HQ else torch_npu.npu_dynamic_quant(hidden_states)
         if path is SharedExpertMLPPath.A8_MXFP_FUSED:
             return torch_npu.npu_dynamic_mx_quant(
                 hidden_states,

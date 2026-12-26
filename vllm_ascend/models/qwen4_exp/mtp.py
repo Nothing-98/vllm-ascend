@@ -20,6 +20,7 @@ from typing import Any
 
 import regex as re
 import torch
+from vllm_ascend import w9_step as w9
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import logger
@@ -242,6 +243,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
         hc_count = self.hc_count
         hidden_size = self.hidden_size
+        w9.begin(positions)
         # The draft is text-only; M-RoPE rows are identical for text tokens.
         if positions.ndim > 1:
             positions = positions[0]

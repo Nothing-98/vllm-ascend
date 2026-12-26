@@ -11,6 +11,7 @@ import threading
 from typing import Any
 
 import torch
+from vllm_ascend import w9_step as w9
 from vllm.logger import logger
 
 # DQSA-R036
@@ -792,8 +793,8 @@ def try_gdn_verify_v2(
     v_b = v.squeeze(0).contiguous()
     a_b = a.contiguous()
     b_b = b.contiguous()
-    qsl_i = query_start_loc if query_start_loc.dtype == torch.int32 else query_start_loc.to(torch.int32)
-    sidx_i = state_indices if state_indices.dtype == torch.int32 else state_indices.to(torch.int32)
+    qsl_i = w9.meta(query_start_loc)
+    sidx_i = w9.meta(state_indices)
 
     use_ng = 0
     z_b = v_b
@@ -1025,11 +1026,10 @@ def try_qsa_c8_union(
             return False
 
     ks = key_scales.squeeze(-1) if (key_scales.ndim == 4 and key_scales.shape[-1] == 1) else key_scales
-    t2r = token_to_req if token_to_req.dtype == torch.int32 else token_to_req.to(torch.int32)
-    lpos = logical_positions if logical_positions.dtype == torch.int32 else logical_positions.to(torch.int32)
-    slens = seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
-    bt = block_table[: slens.shape[0]]
-    bt_i = bt if bt.dtype == torch.int32 else bt.to(torch.int32)
+    t2r = w9.meta(token_to_req)
+    lpos = w9.meta(logical_positions)
+    slens = w9.meta(seq_lens)
+    bt_i = w9.meta(block_table[:slens.shape[0]])
     ci_i = compact_indices if compact_indices.dtype == torch.int32 else compact_indices.to(torch.int32)
 
     q_int8 = ws["q_int8"][:B, :, :M_pad, :]
@@ -1292,16 +1292,16 @@ def run_gdn_prefill_v6(
     num_actual_tokens = attn_metadata.num_actual_tokens
     conv_state = layer.kv_cache[0]
     ssm_state = layer.kv_cache[1]
-    cu_seqlens = attn_metadata.prefill_query_start_loc.to(torch.int32).contiguous()
-    sidx = attn_metadata.prefill_state_indices.to(torch.int32).contiguous()
+    cu_seqlens = w9.meta(attn_metadata.prefill_query_start_loc)
+    sidx = w9.meta(attn_metadata.prefill_state_indices)
     prefill_init = attn_metadata.prefill_has_initial_state
-    has_init = prefill_init.to(torch.int32).contiguous()
+    has_init = w9.meta(prefill_init)
     B = int(cu_seqlens.shape[0]) - 1
 
     conv_meta = attn_metadata.non_spec_prefill_metadata.causal_conv1d
     if conv_meta.initial_state_mode is not None:
         from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states
-        conv_state_in = gather_ssm_states(conv_state, sidx.clamp(min=0), prefill_init)
+        conv_state_in = gather_ssm_states(conv_state, w9.meta(attn_metadata.prefill_state_indices, clamp=True), prefill_init)
         conv_in_by_seq = True
     else:
         conv_state_in = conv_state
@@ -1431,9 +1431,9 @@ def try_pack_qsa_indices_v14(
         return False
     ext.pack_qsa_indices_v14(
         block_indices,
-        query_positions.to(torch.int32).contiguous(),
-        sequence_lengths.to(torch.int32).contiguous(),
-        token_to_req.to(torch.int32).contiguous(),
+        w9.meta(query_positions),
+        w9.meta(sequence_lengths),
+        w9.meta(token_to_req),
         out,
         int(block_topk),
         int(compress_ratio),
@@ -1593,10 +1593,8 @@ def try_mega_qsa_prewrite_qkv(
     if cos_sin.ndim != 2 or cos_sin.shape[1] != 64 or not cos_sin.is_contiguous():
         return False, None, None
 
-    pos_arg = positions[..., :T]
-    pos_i64 = pos_arg if (pos_arg.dtype == torch.int64 and pos_arg.is_contiguous()) else pos_arg.to(torch.int64).contiguous()
-    slot_arg = slot_mapping[:T]
-    slot_i64 = slot_arg if (slot_arg.dtype == torch.int64 and slot_arg.is_contiguous()) else slot_arg.to(torch.int64).contiguous()
+    pos_i64 = w9.meta(positions[..., :T], torch.int64)
+    slot_i64 = w9.meta(slot_mapping[:T], torch.int64)
 
     k_cache, v_cache, k_scales = kv_cache[0], kv_cache[1], kv_cache[2]
     if k_scales.ndim == 4 and k_scales.shape[-1] == 1:
@@ -1685,20 +1683,17 @@ def try_mega_qli_preprep(
         return False, None, None, None
 
     dev = idx_q.device
-    pos_arg = positions[..., :T]
-    pos_i64 = pos_arg if (pos_arg.dtype == torch.int64 and pos_arg.is_contiguous()) else pos_arg.to(torch.int64).contiguous()
-    raw_bt = raw_metadata.block_table
-    raw_bt_i32 = raw_bt if raw_bt.dtype == torch.int32 else raw_bt.to(torch.int32)
-    raw_slots = raw_metadata.slot_mapping[:T]
-    raw_slots_i64 = raw_slots if (raw_slots.dtype == torch.int64 and raw_slots.is_contiguous()) else raw_slots.to(torch.int64).contiguous()
-    t2r = raw_metadata.token_to_req[:T]
-    t2r_i32 = t2r if (t2r.dtype == torch.int32 and t2r.is_contiguous()) else t2r.to(torch.int32).contiguous()
-    qsl = raw_metadata.query_start_loc
-    qsl_i32 = qsl if (qsl.dtype == torch.int32 and qsl.is_contiguous()) else qsl.to(torch.int32).contiguous()
-    lpos = raw_metadata.logical_positions[:T]
-    lpos_i32 = lpos if (lpos.dtype == torch.int32 and lpos.is_contiguous()) else lpos.to(torch.int32).contiguous()
-    cslots = (compressed_slot_mapping if compressed_slot_mapping is not None else cmp_metadata.slot_mapping)[:T]
-    cslots_i64 = cslots if (cslots.dtype == torch.int64 and cslots.is_contiguous()) else cslots.to(torch.int64).contiguous()
+    pos_i64 = w9.meta(positions[..., :T], torch.int64)
+    raw_bt_i32 = w9.meta(raw_metadata.block_table)
+    raw_slots_i64 = w9.meta(raw_metadata.slot_mapping[:T], torch.int64)
+    t2r_i32 = w9.meta(raw_metadata.token_to_req[:T])
+    qsl_i32 = w9.meta(raw_metadata.query_start_loc)
+    lpos_i32 = w9.meta(raw_metadata.logical_positions[:T])
+    if compressed_slot_mapping is None:
+        cslots_i64 = w9.meta(cmp_metadata.slot_mapping[:T], torch.int64)
+    else:
+        # A scratch mapping may be rewritten between layers.
+        cslots_i64 = compressed_slot_mapping[:T].to(torch.int64).contiguous()
 
     _, _, _, d_i64 = _get_w5_dummies(dev)
     has_rope_cache = rope_cache is not None

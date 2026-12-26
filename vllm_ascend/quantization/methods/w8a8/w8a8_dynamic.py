@@ -18,6 +18,7 @@
 from typing import Any
 
 import torch
+from vllm_ascend import w9_step as w9
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
@@ -110,7 +111,7 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
     ) -> PreparedLinearInput | None:
         if x.dim() != 2:
             return None
-        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
+        quantized_x, pertoken_scale = w9.projection(x, self.act_quant_type)
         return PreparedLinearInput(quantized_x, pertoken_scale, x.dtype)
 
     def apply(
@@ -132,7 +133,7 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
             pertoken_scale = qa.scale
             output_dtype = qa.orig_dtype
         else:
-            quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
+            quantized_x, pertoken_scale = w9.projection(x, self.act_quant_type)
             output_dtype = x.dtype
 
         need_unsqz = False

@@ -315,7 +315,8 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
             # dimension so the triton kernels index it without a transpose.
             if is_conv_state_dim_first():
                 conv_state = conv_state.transpose(-1, -2)
-            conv_weights = self.conv1d.weight.squeeze(1)
+            taps = getattr(self, "_w9_taps", None)
+            conv_weights = self.conv1d.weight.squeeze(1) if taps is None else taps.t()
 
             state_capacity = self.conv_state_len + self.num_spec_tokens
             if state_capacity > 0:
@@ -523,3 +524,16 @@ def patch_upstream_ple_short_conv() -> None:
 
 
 __all__ = ["patch_upstream_ple_short_conv"]
+
+
+@torch.no_grad()
+def prepare_ple_taps(model):
+    # Downstream transpose(0,1).contiguous() now aliases this [K,C] buffer.
+    for layer in model.modules():
+        if not isinstance(layer, Qwen4ExpPLELayer) or not hasattr(layer, "conv1d"):
+            continue
+        taps = layer.conv1d.weight.squeeze(1).t()
+        if hasattr(layer, "_w9_taps"):
+            layer._w9_taps.copy_(taps)
+        else:
+            layer.register_buffer("_w9_taps", taps.contiguous(), persistent=False)
