@@ -13,6 +13,11 @@ from typing import Any
 import torch
 from vllm.logger import logger
 
+# DQSA-R036
+_DQ_ENABLED = os.getenv("VLLM_ASCEND_DQSA_V1", os.getenv("VLLM_ASCEND_DQSA", "0")) == "1"
+if _DQ_ENABLED:
+    from . import dqsa_r036
+
 _BUILD_ROOT = os.environ.get("VLLM_ASCEND_MEGA_BUILD_DIR", "/workspace/build_r369")
 
 
@@ -217,6 +222,8 @@ def _get_ws_qsa_decode(device: torch.device) -> dict[str, torch.Tensor] | None:
             return None
         # Covers B<=128 (Draft G=1) and B<=64 (Verify G=4, M_pad=32) with SplitK<=3
         ws = _alloc_qsa_ws(device, max_groups=128, max_m=32, max_u=2048, max_sk=3)
+        if _DQ_ENABLED:
+            ws.update(dqsa_r036.alloc(device))
         _WS_QSA_DEC[idx] = ws
     return ws
 
@@ -235,6 +242,13 @@ def preallocate_mega_state(device: torch.device) -> None:
     if is_qsa_mega_enabled():
         _get_ws_qsa_decode(device)
         _load_ext("qsa_v13", "qsa_v13_ext")
+    _get_w5_dummies(device)
+    if is_qsa_prewrite_enabled():
+        _load_w5_ext("qsa_prewrite", "mega_qsa_prewrite_nz_ext")
+    if is_qli_preprep_enabled():
+        _load_w5_ext("qli_preprep", "mega_qli_preprep_ext")
+    if is_union_prep_enabled():
+        _load_w5_ext("union_prep", "fast_union_prep_ext")
     logger.info_once("Pre-allocated Mega-Kernel eager global workspaces on %s (outside ACLGraph)", device)
 
 
@@ -665,6 +679,15 @@ def try_qsa_c8_union(
         gate_arg = _get_empty_bf16(dev)
         fused_gate = False
 
+    if _DQ_ENABLED and not grouped_prefill and dqsa_r036.run(
+        query, ci_i, bt_i, t2r, lpos, slens, grp_toks, key_cache, value_cache, ks,
+        v_scale, output, gate_arg, fused_gate, ws,
+    ):
+        if fused_gate:
+            _TLS.qsa_gate_done = True
+        logger.info_once("DQSA-R036 Decode HND active (B=%d, G=%d)", B, G)
+        return True
+
     ext.qsa_v13_prepare(
         query.contiguous(), ci_i.contiguous(), bt_i.contiguous(), t2r.contiguous(),
         lpos.contiguous(), slens.contiguous(), grp_toks,
@@ -734,7 +757,8 @@ def can_run_gdn_prefill_v6(
 ) -> bool:
     if not is_gdn_prefill_v6_enabled():
         return False
-    if _load_w4_ext("gdn_v6", "gdn_mega_prefill_v6_ext") is None:
+    has_v62 = is_gdn_prefill_v62_enabled() and (_load_w5_ext("gdn_v62", "gdn_mega_prefill_v62_ext") is not None)
+    if not has_v62 and _load_w4_ext("gdn_v6", "gdn_mega_prefill_v6_ext") is None:
         logger.warning_once("[W4-V6-SKIP] ext_none")
         return False
     if (
@@ -862,13 +886,11 @@ def run_gdn_prefill_v6(
     attn_metadata: Any,
     conv_weights_T: torch.Tensor,
 ) -> None:
-    ext = _load_w4_ext("gdn_v6", "gdn_mega_prefill_v6_ext")
+    use_v62 = is_gdn_prefill_v62_enabled()
+    ext_v62 = _load_w5_ext("gdn_v62", "gdn_mega_prefill_v62_ext") if use_v62 else None
+    ext = ext_v62 if ext_v62 is not None else _load_w4_ext("gdn_v6", "gdn_mega_prefill_v6_ext")
     assert ext is not None
     dev = mixed_qkvz.device.index or 0
-    ws = _WS_GDN_V6.get(dev)
-    if ws is None:
-        ws = torch.empty((24 * 480 * 1024,), dtype=torch.uint8, device=mixed_qkvz.device)
-        _WS_GDN_V6[dev] = ws
 
     a_log_t = getattr(layer, "_v6_a_log_f32", None)
     if a_log_t is None:
@@ -903,6 +925,7 @@ def run_gdn_prefill_v6(
     sidx = attn_metadata.prefill_state_indices.to(torch.int32).contiguous()
     prefill_init = attn_metadata.prefill_has_initial_state
     has_init = prefill_init.to(torch.int32).contiguous()
+    B = int(cu_seqlens.shape[0]) - 1
 
     conv_meta = attn_metadata.non_spec_prefill_metadata.causal_conv1d
     if conv_meta.initial_state_mode is not None:
@@ -913,6 +936,59 @@ def run_gdn_prefill_v6(
         conv_state_in = conv_state
         conv_in_by_seq = False
 
+    if ext_v62 is not None:
+        req_bytes = int(ext_v62.gdn_v62_workspace_bytes(num_actual_tokens, B, 16, 32, 24))
+        ws = _WS_GDN_V62.get(dev)
+        if ws is None or ws.numel() < req_bytes:
+            alloc_bytes = max(req_bytes, int(ext_v62.gdn_v62_workspace_bytes(8192, 4, 16, 32, 24)))
+            ws = torch.empty((alloc_bytes,), dtype=torch.uint8, device=mixed_qkvz.device)
+            _WS_GDN_V62[dev] = ws
+        ext_v62.gdn_mega_prefill_v62(
+            mixed_qkvz[:num_actual_tokens],
+            mixed_ba[:num_actual_tokens],
+            conv_weights_T.contiguous(),
+            conv_bias_t,
+            a_log_t,
+            dt_bias_t,
+            norm_w_t,
+            conv_state_in,
+            conv_state,
+            ssm_state,
+            cu_seqlens,
+            sidx,
+            has_init,
+            core_attn_out[:num_actual_tokens],
+            ws,
+            16,
+            32,
+            0,
+            has_conv_bias,
+            2 if getattr(layer.norm, "activation", "silu") == "sigmoid" else 1,
+            True,
+            128.0 ** -0.5,
+            1e-6,
+            float(layer.norm.eps),
+            24,
+            True,
+            conv_in_by_seq,
+            0,
+        )
+        if core_attn_out.shape[0] > num_actual_tokens:
+            core_attn_out[num_actual_tokens:].zero_()
+        logger.info_once(
+            "Wave-5 Mega-GDN-Prefill V6.2 (2-Launch Full-24-AIC + GQA=2 Dedup) ACTIVE "
+            "(T=%d, B=%d, ssm=%s, conv_by_seq=%s)",
+            num_actual_tokens,
+            B,
+            ssm_state.dtype,
+            conv_in_by_seq,
+        )
+        return
+
+    ws = _WS_GDN_V6.get(dev)
+    if ws is None:
+        ws = torch.empty((24 * 480 * 1024,), dtype=torch.uint8, device=mixed_qkvz.device)
+        _WS_GDN_V6[dev] = ws
     ext.gdn_mega_prefill_v6(
         mixed_qkvz[:num_actual_tokens],
         mixed_ba[:num_actual_tokens],
@@ -948,7 +1024,7 @@ def run_gdn_prefill_v6(
         "Wave-4 Mega-GDN-Prefill V6 (1-Launch 11-in-1 AscendC MIX) ACTIVE "
         "(T=%d, B=%d, ssm=%s, conv_by_seq=%s)",
         num_actual_tokens,
-        cu_seqlens.shape[0] - 1,
+        B,
         ssm_state.dtype,
         conv_in_by_seq,
     )
@@ -1000,3 +1076,397 @@ def try_pack_qsa_indices_v14(
         int(output_width),
     )
     return True
+
+
+# =============================================================================
+# Wave-5 Track-N Path-A Mega Kernels:
+#   - Mega-GDN-Prefill V6.2 (VLLM_ASCEND_MEGA_GDN_PREFILL_V62=1/0)
+#   - Mega-QSA-PreWrite-NZ HND (VLLM_ASCEND_MEGA_QSA_PREWRITE=1/0)
+#   - Mega-QLI-PrePrep V2 (VLLM_ASCEND_MEGA_QLI_PREPREP=1/0)
+#   - fast_prepare_union_pages V2 (VLLM_ASCEND_MEGA_UNION_PREP=1/0)
+# =============================================================================
+_W5_BUILD_ROOT = os.environ.get("VLLM_ASCEND_W5_BUILD_DIR", "/workspace/build_w5")
+_WS_GDN_V62: dict[int, torch.Tensor] = {}
+_WS_UNION_PREP: dict[int, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_W5_DUMMY_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def is_gdn_prefill_v62_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_GDN_PREFILL_V62", "1")
+
+
+def is_qsa_prewrite_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_QSA_PREWRITE", "1")
+
+
+def is_qli_preprep_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_QLI_PREPREP", "1")
+
+
+def is_union_prep_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_UNION_PREP", "1")
+
+
+def _load_w5_ext(subdir: str, mod_name: str) -> Any | None:
+    if mod_name in _EXT_CACHE:
+        return _EXT_CACHE[mod_name]
+    with _EXT_LOCK:
+        if mod_name in _EXT_CACHE:
+            return _EXT_CACHE[mod_name]
+        ext_dir = os.path.join(_W5_BUILD_ROOT, subdir)
+        if not os.path.isdir(ext_dir):
+            logger.warning_once("Wave-5 Mega-kernel dir missing: %s", ext_dir)
+            _EXT_CACHE[mod_name] = None
+            return None
+        if ext_dir not in sys.path:
+            sys.path.insert(0, ext_dir)
+        try:
+            mod = importlib.import_module(mod_name)
+            _EXT_CACHE[mod_name] = mod
+            logger.info_once("Loaded Wave-5 AscendC Mega-Kernel %s from %s", mod_name, ext_dir)
+            return mod
+        except Exception as exc:
+            logger.warning_once("Failed to load Wave-5 Mega-Kernel %s from %s: %s", mod_name, ext_dir, exc)
+            _EXT_CACHE[mod_name] = None
+            return None
+
+
+def _get_w5_dummies(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = _dev_idx(device)
+    d = _W5_DUMMY_CACHE.get(idx)
+    if d is None:
+        d = (
+            torch.empty((1,), dtype=torch.bfloat16, device=device),
+            torch.empty((1,), dtype=torch.int8, device=device),
+            torch.empty((1,), dtype=torch.float32, device=device),
+            torch.empty((1,), dtype=torch.int64, device=device),
+        )
+        if not _is_capturing():
+            _W5_DUMMY_CACHE[idx] = d
+    return d
+
+
+def set_qli_prepped_query(
+    marker_query: torch.Tensor,
+    q_codes: torch.Tensor,
+    q_scales: torch.Tensor,
+    q_weights: torch.Tensor,
+) -> None:
+    _TLS.w5_qli_prepped = (marker_query.data_ptr(), int(marker_query.shape[0]), q_codes, q_scales, q_weights)
+
+
+def pop_qli_prepped_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    entry = getattr(_TLS, "w5_qli_prepped", None)
+    if entry is None:
+        return None
+    _TLS.w5_qli_prepped = None
+    ptr, rows, qc, qs, qw = entry
+    if int(query.data_ptr()) == ptr and int(query.shape[0]) == rows:
+        return qc, qs, qw
+    return None
+
+
+def clear_qli_prepped_query() -> None:
+    _TLS.w5_qli_prepped = None
+
+
+def try_mega_qsa_prewrite_qkv(
+    layer: Any,
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    q_out: torch.Tensor,
+    gate_out: torch.Tensor,
+    kv_cache: tuple[torch.Tensor, ...],
+    *,
+    write_k_rot: bool = False,
+) -> tuple[bool, torch.Tensor | None, torch.Tensor | None]:
+    """Wave-5 Mega-QSA-PreWrite-NZ (HND mode=0, interleaved Q/Gate split + RMSNorm + MRoPE + INT8 KV write)."""
+    if not is_qsa_prewrite_enabled():
+        return False, None, None
+    ext = _load_w5_ext("qsa_prewrite", "mega_qsa_prewrite_nz_ext")
+    if ext is None:
+        return False, None, None
+    if (
+        qkv.device.type != "npu"
+        or qkv.dtype != torch.bfloat16
+        or qkv.ndim != 2
+        or qkv.shape[1] != 9216
+        or qkv.stride(-1) != 1
+        or layer.num_heads != 16
+        or layer.num_kv_heads != 2
+        or layer.head_dim != 256
+        or len(kv_cache) != 3
+        or kv_cache[0].dtype != torch.int8
+        or kv_cache[0].ndim != 4
+        or kv_cache[0].shape[1:] != (2, 128, 256)
+        or getattr(layer, "q_rot", None) is not None
+        or getattr(layer, "is_mtp_qsa", False)
+    ):
+        return False, None, None
+
+    T = int(qkv.shape[0])
+    if T <= 0:
+        return False, None, None
+    if slot_mapping.numel() < T:
+        return False, None, None
+
+    inv_v = getattr(layer, "_w5_inv_v_scale", None)
+    if inv_v is None:
+        if _is_capturing():
+            return False, None, None
+        inv_v = (1.0 / layer.fa_v.scale.detach().float()).contiguous()
+        layer._w5_inv_v_scale = inv_v
+
+    cos_sin = layer.rotary_emb._match_cos_sin_cache_dtype(qkv)  # noqa: SLF001
+    if cos_sin.ndim != 2 or cos_sin.shape[1] != 64 or not cos_sin.is_contiguous():
+        return False, None, None
+
+    pos_arg = positions[..., :T]
+    pos_i64 = pos_arg if (pos_arg.dtype == torch.int64 and pos_arg.is_contiguous()) else pos_arg.to(torch.int64).contiguous()
+    slot_arg = slot_mapping[:T]
+    slot_i64 = slot_arg if (slot_arg.dtype == torch.int64 and slot_arg.is_contiguous()) else slot_arg.to(torch.int64).contiguous()
+
+    k_cache, v_cache, k_scales = kv_cache[0], kv_cache[1], kv_cache[2]
+    if k_scales.ndim == 4 and k_scales.shape[-1] == 1:
+        k_scales = k_scales.squeeze(-1)
+
+    d_bf16, d_i8, d_f32, _ = _get_w5_dummies(qkv.device)
+    k_rot_out = qkv.new_empty((T, 2, 256)) if write_k_rot else d_bf16
+    v_cur = qkv[:, 8704:9216].as_strided((T, 2, 256), (int(qkv.stride(0)), 256, 1))
+
+    ext.mega_qsa_prewrite_nz(
+        qkv,
+        qkv[:, 8192:8704],
+        qkv[:, 8704:9216],
+        layer.q_norm.weight,
+        layer.k_norm.weight,
+        cos_sin,
+        pos_i64,
+        slot_i64,
+        inv_v,
+        q_out,
+        k_rot_out,
+        d_i8,
+        d_f32,
+        k_cache,
+        v_cache,
+        k_scales,
+        kv_layout_mode=0,
+        write_k_rot=write_k_rot,
+        emit_q_int8=0,
+        mrope_sec_h=11,
+        mrope_sec_w=10,
+        eps=float(layer.q_norm.variance_epsilon),
+        sm_scale=1.0 / 16.0,
+        q_gate_interleaved=True,
+        gate_out=gate_out,
+    )
+    logger.info_once("Wave-5 Mega-QSA-PreWrite-NZ (HND Q/Gate Fused) ACTIVE (T=%d, write_k_rot=%s)", T, write_k_rot)
+    return True, (k_rot_out if write_k_rot else None), v_cur
+
+
+def try_mega_qli_preprep(
+    indexer: Any,
+    idx_q: torch.Tensor,
+    idx_k: torch.Tensor,
+    positions: torch.Tensor,
+    raw_metadata: Any,
+    cmp_metadata: Any,
+    *,
+    q_already_normed: bool = False,
+    do_q: bool = True,
+    compressed_cache: torch.Tensor | None = None,
+    compressed_slot_mapping: torch.Tensor | None = None,
+) -> tuple[bool, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Wave-5 Mega-QLI-PrePrep V2 (48-AIV 1-Launch Zero-WAR-Race, explicit compressed_cache / QLISidePool compatible)."""
+    if not is_qli_preprep_enabled():
+        return False, None, None, None
+    ext = _load_w5_ext("qli_preprep", "mega_qli_preprep_ext")
+    if ext is None:
+        return False, None, None, None
+    if getattr(raw_metadata, "pcp_context", None) is not None:
+        return False, None, None, None
+
+    cmp_cache = compressed_cache if compressed_cache is not None else indexer.compressed_key_cache.kv_cache
+    raw_k_cache = indexer.raw_key_cache.key_cache
+    rope_cache = indexer.raw_key_cache.rope_position_cache
+    if (
+        not isinstance(cmp_cache, torch.Tensor)
+        or cmp_cache.dtype != torch.int8
+        or cmp_cache.ndim != 4
+        or cmp_cache.shape[2:] != (1, 132)
+        or indexer.compress_ratio != 4
+        or indexer.index_n_heads != 4
+        or indexer.index_head_dim != 128
+        or idx_q.device.type != "npu"
+        or idx_q.dtype != torch.bfloat16
+        or idx_k.dtype != torch.bfloat16
+    ):
+        return False, None, None, None
+
+    T = int(raw_metadata.num_actual_tokens)
+    if T <= 0 or idx_q.shape[0] < T or idx_k.shape[0] < T:
+        return False, None, None, None
+
+    cos_sin = indexer.rotary_emb._match_cos_sin_cache_dtype(idx_k)  # noqa: SLF001
+    if cos_sin.ndim != 2 or cos_sin.shape[1] != 64 or not cos_sin.is_contiguous():
+        return False, None, None, None
+
+    dev = idx_q.device
+    pos_arg = positions[..., :T]
+    pos_i64 = pos_arg if (pos_arg.dtype == torch.int64 and pos_arg.is_contiguous()) else pos_arg.to(torch.int64).contiguous()
+    raw_bt = raw_metadata.block_table
+    raw_bt_i32 = raw_bt if raw_bt.dtype == torch.int32 else raw_bt.to(torch.int32)
+    raw_slots = raw_metadata.slot_mapping[:T]
+    raw_slots_i64 = raw_slots if (raw_slots.dtype == torch.int64 and raw_slots.is_contiguous()) else raw_slots.to(torch.int64).contiguous()
+    t2r = raw_metadata.token_to_req[:T]
+    t2r_i32 = t2r if (t2r.dtype == torch.int32 and t2r.is_contiguous()) else t2r.to(torch.int32).contiguous()
+    qsl = raw_metadata.query_start_loc
+    qsl_i32 = qsl if (qsl.dtype == torch.int32 and qsl.is_contiguous()) else qsl.to(torch.int32).contiguous()
+    lpos = raw_metadata.logical_positions[:T]
+    lpos_i32 = lpos if (lpos.dtype == torch.int32 and lpos.is_contiguous()) else lpos.to(torch.int32).contiguous()
+    cslots = (compressed_slot_mapping if compressed_slot_mapping is not None else cmp_metadata.slot_mapping)[:T]
+    cslots_i64 = cslots if (cslots.dtype == torch.int64 and cslots.is_contiguous()) else cslots.to(torch.int64).contiguous()
+
+    _, _, _, d_i64 = _get_w5_dummies(dev)
+    has_rope_cache = rope_cache is not None
+    rope_arg = rope_cache if has_rope_cache else d_i64
+
+    q_codes = torch.empty((T, 4, 128), dtype=torch.int8, device=dev) if do_q else torch.empty((1, 4, 128), dtype=torch.int8, device=dev)
+    q_scales = torch.empty((T, 4), dtype=torch.float16, device=dev) if do_q else torch.empty((1, 4), dtype=torch.float16, device=dev)
+    q_weights = torch.empty((T, 4), dtype=torch.float16, device=dev) if do_q else torch.empty((1, 4), dtype=torch.float16, device=dev)
+
+    from vllm_ascend.models.qwen4_exp.c8_formats import INT8_C8_SCALE_MIN
+    ext.run_mega_qli_preprep(
+        idx_q[:T],
+        idx_k[:T],
+        indexer.q_layernorm.weight.contiguous(),
+        indexer.k_layernorm.weight.contiguous(),
+        cos_sin,
+        pos_i64,
+        raw_k_cache,
+        rope_arg,
+        raw_bt_i32,
+        raw_slots_i64,
+        t2r_i32,
+        qsl_i32,
+        lpos_i32,
+        cslots_i64,
+        cmp_cache,
+        q_codes,
+        q_scales,
+        q_weights,
+        1 if has_rope_cache else 0,
+        1 if q_already_normed else 0,
+        1 if do_q else 0,
+        1,
+        float(indexer.q_layernorm.variance_epsilon),
+        float(indexer.k_layernorm.variance_epsilon),
+        float(INT8_C8_SCALE_MIN),
+        1.0 / math.sqrt(128.0),
+        11,
+        10,
+        48,
+    )
+    logger.info_once(
+        "Wave-5 Mega-QLI-PrePrep V2 (1-Launch Zero-WAR-Race) ACTIVE (T=%d, do_q=%s, normed=%s, rope_cache=%s)",
+        T, do_q, q_already_normed, has_rope_cache,
+    )
+    return True, (q_codes if do_q else None), (q_scales if do_q else None), (q_weights if do_q else None)
+
+
+def try_fast_prepare_union_pages(
+    num_pages: int,
+    slots: torch.Tensor,
+    indices: torch.Tensor,
+    positions: torch.Tensor,
+    lengths: torch.Tensor,
+    requests: torch.Tensor,
+    table: torch.Tensor,
+    use_request_superset: bool,
+    superset_cols: int,
+    history_lengths: torch.Tensor | None,
+    history_cols: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Wave-5 fast_prepare_union_pages V2 (48-AIV UB bitmask + zero GM scalar loop)."""
+    if not is_union_prep_enabled():
+        return None
+    ext = _load_w5_ext("union_prep", "fast_union_prep_ext")
+    if ext is None:
+        return None
+    groups = int(indices.shape[1]) - 3
+    if (
+        table.device.type != "npu"
+        or num_pages <= 0
+        or num_pages > 131072
+        or groups < 0
+        or groups > 512
+        or table.shape[1] > 8192
+    ):
+        return None
+
+    dev = table.device
+    idx = _dev_idx(dev)
+    num_words = (((num_pages + 31) // 32) + 7) // 8 * 8
+    ws = _WS_UNION_PREP.get(idx)
+    if ws is None or ws[0] < num_pages:
+        cap = max(num_pages, 32768)
+        cap_words = (((cap + 31) // 32) + 7) // 8 * 8
+        ws = (
+            cap,
+            torch.empty((48, cap_words), dtype=torch.int32, device=dev),
+            torch.empty((cap,), dtype=torch.int64, device=dev),
+            torch.empty((cap,), dtype=torch.int32, device=dev),
+            torch.empty((8,), dtype=torch.int32, device=dev),
+        )
+        if not _is_capturing():
+            _WS_UNION_PREP[idx] = ws
+    _, partial_bits, pages_buf, restore_buf, counts_buf = ws
+
+    slots_flat = slots.reshape(-1)
+    slots_i64 = slots_flat if (slots_flat.dtype == torch.int64 and slots_flat.is_contiguous()) else slots_flat.to(torch.int64).contiguous()
+    page_map = torch.empty((num_pages,), dtype=torch.int32, device=dev)
+    dest = torch.empty((slots_i64.numel(),), dtype=torch.int64, device=dev)
+
+    idx_i32 = indices if indices.dtype == torch.int32 else indices.to(torch.int32)
+    pos_i32 = positions if (positions.dtype == torch.int32 and positions.is_contiguous()) else positions.to(torch.int32).contiguous()
+    len_i32 = lengths if (lengths.dtype == torch.int32 and lengths.is_contiguous()) else lengths.to(torch.int32).contiguous()
+    req_i32 = requests if (requests.dtype == torch.int32 and requests.is_contiguous()) else requests.to(torch.int32).contiguous()
+    tbl_i32 = table if table.dtype == torch.int32 else table.to(torch.int32)
+    hlen_i32 = (
+        (history_lengths if (history_lengths.dtype == torch.int32 and history_lengths.is_contiguous()) else history_lengths.to(torch.int32).contiguous())
+        if history_lengths is not None
+        else len_i32
+    )
+
+    ext.run_fast_union_prep(
+        idx_i32,
+        pos_i32,
+        len_i32,
+        req_i32,
+        tbl_i32,
+        hlen_i32,
+        slots_i64,
+        partial_bits[:, :num_words].contiguous() if partial_bits.shape[1] != num_words else partial_bits,
+        page_map,
+        pages_buf,
+        restore_buf,
+        counts_buf,
+        dest,
+        int(num_pages),
+        int(groups),
+        int(superset_cols),
+        int(history_cols),
+        1 if use_request_superset else 0,
+        1 if history_lengths is not None else 0,
+    )
+    c_list = counts_buf[:2].tolist()
+    count, rcount = int(c_list[0]), int(c_list[1])
+    pages = pages_buf[:count].clone()
+    restore_indices = restore_buf[:rcount].clone() if history_lengths is not None else None
+    logger.info_once(
+        "Wave-5 fast_prepare_union_pages V2 ACTIVE (num_pages=%d, superset=%s, count=%d, restore=%s)",
+        num_pages, use_request_superset, count, rcount if history_lengths is not None else None,
+    )
+    return pages, dest, page_map, restore_indices
