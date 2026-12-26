@@ -1955,6 +1955,111 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
     return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
 
 
+if __import__('os').environ.get('S54_META') == '1':
+    from meta54 import mask_slots, work_owner
+    _logical_positions54 = qsa_indexer._logical_positions
+    compressed_qsa_slot_mapping54 = qsa_indexer.compressed_qsa_slot_mapping
+    circular_qsa_slot_mapping54 = qsa_indexer.circular_qsa_slot_mapping
+
+    def make_meta54(
+        common_attn_metadata: CommonAttentionMetadata,
+        token_to_req_buffer: torch.Tensor,
+        logical_positions_buffer: torch.Tensor,
+        visible_blocks_buffer: torch.Tensor,
+        slot_mapping_buffer: torch.Tensor,
+        *,
+        storage_block_size: int,
+        compress_ratio: int,
+        circular_buffer_size: int = 0,
+        k_work_metadata_buffer: torch.Tensor | None = None,
+        request_capacity: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        del request_capacity
+        num_tokens = common_attn_metadata.num_actual_tokens
+        num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
+        logical_positions = logical_positions_buffer[:num_tokens]
+        visible_blocks = visible_blocks_buffer[:num_tokens]
+
+        token_to_req = common_attn_metadata.token_to_req_indices(token_to_req_buffer)[:num_tokens]
+        logical_positions[:num_mapped_tokens].copy_(
+            _logical_positions54(
+                common_attn_metadata.query_start_loc,
+                common_attn_metadata.seq_lens,
+                token_to_req[:num_mapped_tokens],
+                num_mapped_tokens,
+            )
+        )
+        if num_mapped_tokens < num_tokens:
+            logical_positions[num_mapped_tokens:].fill_(-1)
+        row_seq_lens = common_attn_metadata.seq_lens.index_select(0, token_to_req.long())
+        visible_blocks.copy_(
+            torch.minimum(
+                (logical_positions + 1) // compress_ratio,
+                row_seq_lens // compress_ratio,
+            )
+            .clamp_min_(0)
+            .to(torch.int32)
+        )
+        if circular_buffer_size > 0:
+            slot_mapping = circular_qsa_slot_mapping54(
+                common_attn_metadata.block_table_tensor,
+                token_to_req,
+                logical_positions,
+                circular_buffer_size,
+                query_start_loc=common_attn_metadata.query_start_loc,
+                out=slot_mapping_buffer,
+            )
+        elif compress_ratio == 1:
+            slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+        else:
+            slot_mapping = compressed_qsa_slot_mapping54(
+                common_attn_metadata.block_table_tensor,
+                token_to_req,
+                logical_positions,
+                storage_block_size,
+                compress_ratio,
+                slot_mapping_buffer,
+            )
+            mask_slots(slot_mapping, common_attn_metadata.slot_mapping[:num_tokens] < 0)
+        if k_work_metadata_buffer is not None:
+            query_lens = (
+                common_attn_metadata.query_start_loc[1:]
+                - common_attn_metadata.query_start_loc[:-1]
+            )
+            chunk_starts = common_attn_metadata.seq_lens - query_lens
+            num_work_per_request = (
+                common_attn_metadata.seq_lens // compress_ratio
+                - chunk_starts // compress_ratio
+            )
+            num_work_per_request = torch.where(
+                query_lens > 0, num_work_per_request.clamp_min(1), 0
+            )
+            k_start_loc = torch.empty(
+                query_lens.shape[0] + 1,
+                dtype=torch.int32,
+                device=query_lens.device,
+            )
+            k_start_loc[0] = 0
+            torch.cumsum(num_work_per_request, 0, out=k_start_loc[1:])
+            work = torch.arange(
+                k_work_metadata_buffer.shape[0],
+                device=k_work_metadata_buffer.device,
+            )
+            requests = work_owner(k_start_loc[1:], work)
+            active = work < k_start_loc[-1]
+            work_in_request = (
+                work - k_start_loc[requests.clamp_max(query_lens.shape[0] - 1)]
+            )
+            k_work_metadata_buffer[:, 0].copy_(
+                torch.where(active, requests, -1).to(torch.int32)
+            )
+            k_work_metadata_buffer[:, 1].copy_(
+                torch.where(active, work_in_request, -1).to(torch.int32)
+            )
+        return token_to_req, logical_positions, visible_blocks, slot_mapping
+    qsa_indexer._build_qsa_metadata_torch = make_meta54
+
+
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
 

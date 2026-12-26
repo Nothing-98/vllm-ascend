@@ -63,7 +63,9 @@ def _load_ext(subdir: str, mod_name: str) -> Any | None:
     with _EXT_LOCK:
         if mod_name in _EXT_CACHE:
             return _EXT_CACHE[mod_name]
-        ext_dir = os.path.join(_BUILD_ROOT, subdir)
+        _w6_root = os.environ.get("VLLM_ASCEND_W6_BUILD_DIR", "")
+        _w6_dir = os.path.join(_w6_root, subdir) if _w6_root else ""
+        ext_dir = _w6_dir if (_w6_dir and os.path.isdir(_w6_dir)) else os.path.join(_BUILD_ROOT, subdir)
         if not os.path.isdir(ext_dir):
             logger.warning_once("Mega-kernel dir missing: %s", ext_dir)
             _EXT_CACHE[mod_name] = None
@@ -265,12 +267,14 @@ def prepare_gdn_mega_layer(layer: Any) -> None:
     norm = getattr(layer, "norm", None)
     if norm is not None and getattr(norm, "weight", None) is not None:
         layer._mega_norm_w_bf16 = norm.weight.detach().to(torch.bfloat16).contiguous()
+        _act_s = str(getattr(norm, "activation", "silu")).lower()
         layer._mega_norm_fusable = (
             bool(getattr(norm, "norm_before_gate", True))
             and getattr(norm, "bias", None) is None
-            and str(getattr(norm, "activation", "silu")).lower() in ("silu", "swish")
+            and _act_s in ("silu", "swish", "sigmoid")
         )
-    logger.info_once("Prepared eager Mega-GDN layer weight caches (fusable_norm=%s)", getattr(layer, "_mega_norm_fusable", None))
+        layer._mega_norm_act = 2 if _act_s == "sigmoid" else 1
+    logger.info_once("Prepared eager Mega-GDN layer weight caches (fusable_norm=%s, act=%s)", getattr(layer, "_mega_norm_fusable", None), getattr(layer, "_mega_norm_act", None))
 
 
 def _get_ws_qsa_prefill(device: torch.device) -> dict[str, torch.Tensor]:
@@ -472,7 +476,7 @@ def try_gdn_verify_v2(
     z_b = v_b
     nw_arg = v_b
     if norm_fusable and z is not None and nw_b is not None and z.shape[0] >= T:
-        use_ng = 1
+        use_ng = int(getattr(layer, "_mega_norm_act", 1)) if layer is not None else 1
         z_b = z[:T].reshape(T, H_v, V).contiguous()
         nw_arg = nw_b
 
@@ -530,25 +534,36 @@ def try_gdn_commit_v2(
     src_i = state_indices[:B] if state_indices.dtype == torch.int32 else state_indices[:B].to(torch.int32)
     dst_i = final_state_indices[:B] if final_state_indices.dtype == torch.int32 else final_state_indices[:B].to(torch.int32)
 
-    if is_gdn_commit_async() and not torch.npu.is_current_stream_capturing():
+    _use_async = is_gdn_commit_async() and not torch.npu.is_current_stream_capturing()
+    _cores = int(os.environ.get("VLLM_ASCEND_GDN_COMMIT_CORES", "12"))
+    if os.environ.get("S53_LIVE_TUNE") == "1":
+        try:
+            _m = open("/pd-run/evidence/commit_mode", "r").read().strip()
+            if ":" in _m:
+                _k, _v = _m.split(":", 1)
+                _use_async = (_k == "async") and not torch.npu.is_current_stream_capturing()
+                _cores = int(_v)
+        except OSError:
+            pass
+    if _use_async:
         c_stream, ev0, ev1 = _get_commit_stream(dev)
         ev0.record(torch.npu.current_stream(dev))
         with torch.npu.stream(c_stream):
             c_stream.wait_event(ev0)
             ext.run_gdn_mega_commit(
                 s_ptrs, s_strides, r_ptrs, r_strides, acc_i, src_i, dst_i,
-                H_v, L_cap, int(null_block_id), 48,
+                H_v, L_cap, int(null_block_id), _cores,
             )
             ev1.record(c_stream)
         _COMMIT_PENDING[_dev_idx(dev)] = True
     else:
         ext.run_gdn_mega_commit(
             s_ptrs, s_strides, r_ptrs, r_strides, acc_i, src_i, dst_i,
-            H_v, L_cap, int(null_block_id), 48,
+            H_v, L_cap, int(null_block_id), _cores,
         )
     logger.info_once(
-        "WP-N1 Mega-GDN-Commit V2 ACTIVE (NL=%d, B=%d, H_v=%d, async=%s)",
-        int(s_ptrs.numel()), B, H_v, is_gdn_commit_async(),
+        "WP-N1 Mega-GDN-Commit V2 ACTIVE (NL=%d, B=%d, H_v=%d, async=%s, cores=%d)",
+        int(s_ptrs.numel()), B, H_v, _use_async, _cores,
     )
     return True
 

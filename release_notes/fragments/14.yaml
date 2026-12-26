@@ -1,0 +1,5 @@
+pr: 14
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can fuse sigmoid normalization into Verify and schedule Commit on the main stream.
