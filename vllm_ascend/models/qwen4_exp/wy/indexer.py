@@ -99,8 +99,8 @@ def forward(layer,pos,x):
     z=torch_npu.npu_quant_matmul(codes,packed.weight,packed.scales,pertoken_scale=scales,output_dtype=BF)
     main,index=z.split((9216,640),dim=1)
     q,k,v,g=layer._project_qkv_gate(main.contiguous(),pos)
-    iq,ik=layer.indexer.prepare_projected_qk(index.contiguous(),pos)
+    index=index.contiguous()
     out = x.new_empty((len(x),16,256))
     layer._run_qsa(x,pos,q.view(-1,16,256),k.view(-1,2,256),v.view(-1,2,256),out,
-                   projected_index_query=iq.view(-1,4,128),projected_index_key=ik.view(-1,1,128))
+                   wy_index=index)
     return layer.o_proj(out.flatten(1)*torch.sigmoid(g))[0]

@@ -2640,6 +2640,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         select_rows: torch.Tensor | None = None,
+        wy_index: torch.Tensor | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -2755,7 +2756,20 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         out_rows = num_tokens if select_rows is None else select_rows.shape[0]
         selected = self.topk_indices_buffer[:out_rows]
         dcp_topk = None
-        if select_rows is not None:
+        wrote_c8 = False
+        if wy_index is not None:
+            target=metadata[self.indexer.compressed_key_cache.prefix]
+            if (not use_dcp and not hisparse and pcp_context is None and not self.indexer.skip_topk
+                    and not self.is_mtp_qsa and getattr(self,"q_rot",None) is None
+                    and num_tokens>=256 and __import__("os").getenv("S30_FUSE_C8")=="1"):
+                from .wy.fusion import run
+                projected_index_query=run(self,wy_index,positions,key,value,main_metadata,side_metadata,target)
+                wrote_c8=projected_index_query is not None
+            if not wrote_c8:
+                projected_index_query,projected_index_key=self.indexer.prepare_projected_qk(wy_index,positions)
+        if wrote_c8:
+            selected=self.indexer._select(projected_index_query,target,selected)
+        elif select_rows is not None:
             compressed = metadata[self.indexer.compressed_key_cache.prefix]
             if projected_index_query is None or projected_index_key is None:
                 projected_index_query, projected_index_key = self.indexer.project_qk(hidden_states, positions)
@@ -2819,7 +2833,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             restore_oscar_output_(self, output)
             return
-        if not can_fuse_main_store:
+        if not can_fuse_main_store and not wrote_c8:
             cache_update_args = (
                 self,
                 write_key,
