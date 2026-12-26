@@ -64,6 +64,7 @@ _LITE_EP2_STATE = None
 _LITE_EP2_FAILED = False
 _FUSED_UNPERM_MOD = None
 _FUSED_UNPERM_TRIED = False
+_FUSED_UNPERM_FP32 = False
 
 
 def _get_lite_ep2_enabled() -> bool:
@@ -75,14 +76,16 @@ def _get_fused_unperm_enabled() -> bool:
 
 
 def _ensure_fused_unpermute():
-    global _FUSED_UNPERM_MOD, _FUSED_UNPERM_TRIED
+    global _FUSED_UNPERM_MOD, _FUSED_UNPERM_TRIED, _FUSED_UNPERM_FP32
     if _FUSED_UNPERM_TRIED:
         return _FUSED_UNPERM_MOD
     _FUSED_UNPERM_TRIED = True
     if not _get_fused_unperm_enabled():
         return None
+    w9_root = _w3_os.environ.get("VLLM_ASCEND_W9_BUILD_DIR", "/workspace/build_w9")
+    w9_so = _w3_os.path.join(w9_root, "fused_unpermute", "fused_moe_unpermute_ext.so")
     build_root = _w3_os.environ.get("VLLM_ASCEND_MEGA_BUILD_ROOT", "/workspace/build_r369")
-    so_path = _w3_os.path.join(build_root, "fused_unpermute", "fused_moe_unpermute_ext.so")
+    so_path = w9_so if _w3_os.path.isfile(w9_so) else _w3_os.path.join(build_root, "fused_unpermute", "fused_moe_unpermute_ext.so")
     if not _w3_os.path.isfile(so_path):
         return None
     try:
@@ -90,10 +93,12 @@ def _ensure_fused_unpermute():
         mod = _w3_ilu.module_from_spec(spec)
         spec.loader.exec_module(mod)
         _FUSED_UNPERM_MOD = mod
-        print(f"[WAVE3] Loaded FusedMoeUnpermute from {so_path}", flush=True)
+        _FUSED_UNPERM_FP32 = (so_path == w9_so)
+        print(f"[WAVE9] Loaded FusedMoeUnpermute (fp32_probs={_FUSED_UNPERM_FP32}) from {so_path}", flush=True)
     except Exception as exc:
-        print(f"[WAVE3] FusedMoeUnpermute load failed ({exc}), falling back to stock", flush=True)
+        print(f"[WAVE9] FusedMoeUnpermute load failed ({exc}), falling back to stock", flush=True)
         _FUSED_UNPERM_MOD = None
+        _FUSED_UNPERM_FP32 = False
     return _FUSED_UNPERM_MOD
 
 
@@ -670,24 +675,27 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        _probs = combine_metadata.topk_weights.to(hidden_states.dtype)
+        _raw_probs = combine_metadata.topk_weights
         _idx = combine_metadata.expanded_row_idx
         if (
             _ensure_fused_unpermute() is not None
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.dim() == 2
             and hidden_states.size(1) == 2048
-            and _probs.dim() == 2
-            and _probs.size(1) == 8
+            and _raw_probs.dim() == 2
+            and _raw_probs.size(1) == 8
             and _idx.dtype == torch.int32
+            and _raw_probs.dtype in (torch.float32, torch.bfloat16)
         ):
+            _probs = _raw_probs if (_FUSED_UNPERM_FP32 or _raw_probs.dtype == hidden_states.dtype) else _raw_probs.to(hidden_states.dtype)
             final_hidden_states = torch.ops.fused_moe_unpermute.run(
-                hidden_states.contiguous(),
-                _idx.contiguous(),
-                _probs.contiguous(),
+                hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous(),
+                _idx if _idx.is_contiguous() else _idx.contiguous(),
+                _probs if _probs.is_contiguous() else _probs.contiguous(),
                 48,
             )
         else:
+            _probs = _raw_probs.to(hidden_states.dtype)
             final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
                 permuted_tokens=hidden_states,
                 sorted_indices=_idx,
