@@ -18,6 +18,13 @@ struct GdnMegaVerifyParams {
     float norm_eps;
     int64_t state_slot_stride;
     int64_t replay_slot_stride;
+    int64_t q_row_stride;
+    int64_t k_row_stride;
+    int64_t v_row_stride;
+    int64_t z_row_stride;
+    int64_t out_row_stride;
+    int64_t a_row_stride;
+    int64_t b_row_stride;
     uint64_t ws_p_addr;
     uint64_t ws_y_addr;
     uint64_t ffts_addr;
@@ -77,6 +84,44 @@ void run_gdn_mega_verify(
     p.state_slot_stride = static_cast<int64_t>(state.stride(0));
     p.replay_slot_stride = static_cast<int64_t>(replay.stride(0));
 
+    // Wave-9 V3.1 Native Strided Direct Read:
+    // q/k/v/z/out are [..., T, H, 128]; token row stride is stride(-3).
+    // a/b are [..., T, H_v]; token row stride is stride(-2).
+    const int64_t qk_min_stride = static_cast<int64_t>(p.H_k) * 128;
+    const int64_t vo_min_stride = static_cast<int64_t>(p.H_v) * 128;
+    p.q_row_stride = (q.dim() >= 3 && q.size(-3) > 1) ? q.stride(-3) : qk_min_stride;
+    p.k_row_stride = (k.dim() >= 3 && k.size(-3) > 1) ? k.stride(-3) : qk_min_stride;
+    p.v_row_stride = (v.dim() >= 3 && v.size(-3) > 1) ? v.stride(-3) : vo_min_stride;
+    p.z_row_stride = (use_gated_norm && z.numel() > 0 && z.dim() >= 3 && z.size(-3) > 1) ? z.stride(-3) : vo_min_stride;
+    p.out_row_stride = (out.dim() >= 3 && out.size(-3) > 1) ? out.stride(-3) : vo_min_stride;
+    p.a_row_stride = (a.dim() >= 2 && a.size(-2) > 1) ? a.stride(-2) : static_cast<int64_t>(p.H_v);
+    p.b_row_stride = (b.dim() >= 2 && b.size(-2) > 1) ? b.stride(-2) : static_cast<int64_t>(p.H_v);
+
+    // For T==1 views from a strided parent, PyTorch still preserves stride(-3) > min_stride;
+    // qlen <= 1 only reads 1 row so row_stride is unused, except bos * row_stride when bos > 0 -> always read stride(-3)!
+    if (q.dim() >= 3) p.q_row_stride = q.stride(-3);
+    if (k.dim() >= 3) p.k_row_stride = k.stride(-3);
+    if (v.dim() >= 3) p.v_row_stride = v.stride(-3);
+    if (use_gated_norm && z.numel() > 0 && z.dim() >= 3) p.z_row_stride = z.stride(-3);
+    if (out.dim() >= 3) p.out_row_stride = out.stride(-3);
+    if (a.dim() >= 2) p.a_row_stride = a.stride(-2);
+    if (b.dim() >= 2) p.b_row_stride = b.stride(-2);
+
+    TORCH_CHECK(q.stride(-1) == 1 && q.stride(-2) == 128 && (p.q_row_stride % 16) == 0 && p.q_row_stride >= qk_min_stride,
+                "gdn_mega_verify V3.1 invalid q stride: ", q.strides());
+    TORCH_CHECK(k.stride(-1) == 1 && k.stride(-2) == 128 && (p.k_row_stride % 16) == 0 && p.k_row_stride >= qk_min_stride,
+                "gdn_mega_verify V3.1 invalid k stride: ", k.strides());
+    TORCH_CHECK(v.stride(-1) == 1 && v.stride(-2) == 128 && (p.v_row_stride % 16) == 0 && p.v_row_stride >= vo_min_stride,
+                "gdn_mega_verify V3.1 invalid v stride: ", v.strides());
+    TORCH_CHECK(out.stride(-1) == 1 && out.stride(-2) == 128 && (p.out_row_stride % 16) == 0 && p.out_row_stride >= vo_min_stride,
+                "gdn_mega_verify V3.1 invalid out stride: ", out.strides());
+    if (use_gated_norm && z.numel() > 0) {
+        TORCH_CHECK(z.stride(-1) == 1 && z.stride(-2) == 128 && (p.z_row_stride % 16) == 0 && p.z_row_stride >= vo_min_stride,
+                    "gdn_mega_verify V3.1 invalid z stride: ", z.strides());
+    }
+    TORCH_CHECK(a.stride(-1) == 1 && p.a_row_stride >= p.H_v, "gdn_mega_verify V3.1 invalid a stride: ", a.strides());
+    TORCH_CHECK(b.stride(-1) == 1 && p.b_row_stride >= p.H_v, "gdn_mega_verify V3.1 invalid b stride: ", b.strides());
+
     void* stream = c10_npu::getCurrentNPUStream().stream();
     int32_t num_pairs = (p.B * p.H_v + 1) / 2;
     uint32_t bdim = static_cast<uint32_t>(num_pairs < 24 ? num_pairs : 24);
@@ -94,7 +139,7 @@ void run_gdn_mega_verify(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("run_gdn_mega_verify", &run_gdn_mega_verify, "WP-N1 Mega-GDN-Verify V3 (Lazy Commit-in-Verify)",
+    m.def("run_gdn_mega_verify", &run_gdn_mega_verify, "Wave-9 Mega-GDN-Verify V3.1 (Native Strided + Lazy Commit-in-Verify)",
           py::arg("a_log"), py::arg("a"), py::arg("b"), py::arg("dt_bias"),
           py::arg("q"), py::arg("k"), py::arg("v"),
           py::arg("state"), py::arg("replay"),

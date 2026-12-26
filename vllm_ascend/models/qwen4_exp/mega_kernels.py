@@ -58,6 +58,20 @@ def is_qli_prep_enabled() -> bool:
     return _env_flag("VLLM_ASCEND_MEGA_QLI_PREP", "1")
 
 
+def is_mega_p_qsa_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_P_QSA", "1")
+
+
+def get_mega_p_qsa_group_size() -> int:
+    if _MEGA_P_QSA_G_OVERRIDE in (2, 4, 8, 16):
+        return int(_MEGA_P_QSA_G_OVERRIDE)
+    try:
+        g = int(os.environ.get("VLLM_ASCEND_MEGA_P_QSA_G", "8"))
+    except Exception:
+        g = 8
+    return g if g in (2, 4, 8, 16) else 8
+
+
 _EXT_CACHE: dict[str, Any] = {}
 _EXT_LOCK = threading.Lock()
 
@@ -68,11 +82,15 @@ def _load_ext(subdir: str, mod_name: str) -> Any | None:
     with _EXT_LOCK:
         if mod_name in _EXT_CACHE:
             return _EXT_CACHE[mod_name]
+        _w9_root = os.environ.get("VLLM_ASCEND_W9_BUILD_DIR", "/workspace/build_w9")
+        _w9_dir = os.path.join(_w9_root, subdir) if _w9_root else ""
         _w7_root = os.environ.get("VLLM_ASCEND_W7_BUILD_DIR", "")
         _w7_dir = os.path.join(_w7_root, subdir) if _w7_root else ""
         _w6_root = os.environ.get("VLLM_ASCEND_W6_BUILD_DIR", "")
         _w6_dir = os.path.join(_w6_root, subdir) if _w6_root else ""
-        if _w7_dir and os.path.isdir(_w7_dir):
+        if _w9_dir and os.path.isdir(_w9_dir):
+            ext_dir = _w9_dir
+        elif _w7_dir and os.path.isdir(_w7_dir):
             ext_dir = _w7_dir
         elif _w6_dir and os.path.isdir(_w6_dir):
             ext_dir = _w6_dir
@@ -128,6 +146,19 @@ _WS_GDN_V5: dict[int, tuple[torch.Tensor, ...]] = {}
 _WS_GDN_VERIFY: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _WS_QSA_DEC: dict[int, dict[str, torch.Tensor]] = {}
 _WS_QSA_PRE: dict[int, dict[str, torch.Tensor]] = {}
+_WS_MEGA_P_QSA: dict[int, dict[str, Any]] = {}
+_MEGA_P_QSA_EXT: Any = None
+_MEGA_P_QSA_G_OVERRIDE: int | None = None
+
+
+def _get_mega_p_qsa_ext() -> Any:
+    global _MEGA_P_QSA_EXT
+    if _MEGA_P_QSA_EXT is not None:
+        return _MEGA_P_QSA_EXT
+    ext = _load_ext("mega_p_qsa", "mega_p_qsa_v16_ext")
+    if ext is not None:
+        _MEGA_P_QSA_EXT = ext
+    return ext
 _COMMIT_STREAMS: dict[int, tuple[torch.npu.Stream, torch.npu.Event, torch.npu.Event]] = {}
 _COMMIT_PENDING: dict[int, bool] = {}
 _ARANGE_CACHE: dict[int, torch.Tensor] = {}
@@ -788,11 +819,29 @@ def try_gdn_verify_v2(
         return None
     ws_p, ws_y = ws_pair
 
-    q_b = q.squeeze(0).contiguous()
-    k_b = k.squeeze(0).contiguous()
-    v_b = v.squeeze(0).contiguous()
-    a_b = a.contiguous()
-    b_b = b.contiguous()
+    def _strided_or_contig_qkv(t: torch.Tensor, min_stride: int) -> torch.Tensor:
+        t3 = t.squeeze(0)
+        if (
+            t3.dim() == 3
+            and t3.stride(-1) == 1
+            and t3.stride(-2) == 128
+            and (t3.stride(-3) % 16) == 0
+            and t3.stride(-3) >= min_stride
+            and ((t3.stride(-3) - 128) // 16) <= 65535
+        ):
+            return t3
+        return t3.contiguous()
+
+    def _strided_or_contig_ab(t: torch.Tensor) -> torch.Tensor:
+        if t.dim() >= 2 and t.stride(-1) == 1 and t.stride(-2) >= H_v:
+            return t
+        return t.contiguous()
+
+    q_b = _strided_or_contig_qkv(q, H_k * K)
+    k_b = _strided_or_contig_qkv(k, H_k * K)
+    v_b = _strided_or_contig_qkv(v, H_v * V)
+    a_b = _strided_or_contig_ab(a)
+    b_b = _strided_or_contig_ab(b)
     qsl_i = w9.meta(query_start_loc)
     sidx_i = w9.meta(state_indices)
 
@@ -801,7 +850,26 @@ def try_gdn_verify_v2(
     nw_arg = v_b
     if norm_fusable and z is not None and nw_b is not None and z.shape[0] >= T:
         use_ng = int(getattr(layer, "_mega_norm_act", 1)) if layer is not None else 1
-        z_b = z[:T].reshape(T, H_v, V).contiguous()
+        z_sl = z[:T]
+        if (
+            z_sl.dim() == 2
+            and z_sl.shape[1] == H_v * V
+            and z_sl.stride(1) == 1
+            and (z_sl.stride(0) % 16) == 0
+            and z_sl.stride(0) >= H_v * V
+            and ((z_sl.stride(0) - V) // 16) <= 65535
+        ):
+            z_b = z_sl.as_strided((T, H_v, V), (int(z_sl.stride(0)), V, 1))
+        elif (
+            z_sl.dim() == 3
+            and z_sl.stride(-1) == 1
+            and z_sl.stride(-2) == V
+            and (z_sl.stride(-3) % 16) == 0
+            and z_sl.stride(-3) >= H_v * V
+        ):
+            z_b = z_sl
+        else:
+            z_b = z_sl.reshape(T, H_v, V).contiguous()
         nw_arg = nw_b
 
     if out_buf is not None and out_buf.shape[:1] == (T,) and out_buf.dtype == torch.bfloat16 and out_buf.is_contiguous():
@@ -1551,6 +1619,9 @@ def try_mega_qsa_prewrite_qkv(
     kv_cache: tuple[torch.Tensor, ...],
     *,
     write_k_rot: bool = False,
+    emit_q_int8: int = 0,
+    q_int8_out: torch.Tensor | None = None,
+    q_scale_out: torch.Tensor | None = None,
 ) -> tuple[bool, torch.Tensor | None, torch.Tensor | None]:
     """Wave-5 Mega-QSA-PreWrite-NZ (HND mode=0, interleaved Q/Gate split + RMSNorm + MRoPE + INT8 KV write)."""
     if not is_qsa_prewrite_enabled():
@@ -1604,6 +1675,8 @@ def try_mega_qsa_prewrite_qkv(
     k_rot_out = qkv.new_empty((T, 2, 256)) if write_k_rot else d_bf16
     v_cur = qkv[:, 8704:9216].as_strided((T, 2, 256), (int(qkv.stride(0)), 256, 1))
 
+    q_i8_arg = q_int8_out if (emit_q_int8 and q_int8_out is not None) else d_i8
+    q_sc_arg = q_scale_out if (emit_q_int8 and q_scale_out is not None) else d_f32
     ext.mega_qsa_prewrite_nz(
         qkv,
         qkv[:, 8192:8704],
@@ -1616,14 +1689,14 @@ def try_mega_qsa_prewrite_qkv(
         inv_v,
         q_out,
         k_rot_out,
-        d_i8,
-        d_f32,
+        q_i8_arg,
+        q_sc_arg,
         k_cache,
         v_cache,
         k_scales,
         kv_layout_mode=0,
         write_k_rot=write_k_rot,
-        emit_q_int8=0,
+        emit_q_int8=int(emit_q_int8),
         mrope_sec_h=11,
         mrope_sec_w=10,
         eps=float(layer.q_norm.variance_epsilon),
@@ -1631,8 +1704,178 @@ def try_mega_qsa_prewrite_qkv(
         q_gate_interleaved=True,
         gate_out=gate_out,
     )
-    logger.info_once("Wave-5 Mega-QSA-PreWrite-NZ (HND Q/Gate Fused) ACTIVE (T=%d, write_k_rot=%s)", T, write_k_rot)
+    logger.info_once(
+        "Wave-5/9 Mega-QSA-PreWrite-NZ (HND Q/Gate Fused) ACTIVE (T=%d, write_k_rot=%s, emit_q_int8=%d)",
+        T, write_k_rot, int(emit_q_int8),
+    )
     return True, (k_rot_out if write_k_rot else None), v_cur
+
+
+def _get_ws_mega_p_qsa(device: torch.device, min_tokens: int, min_groups: int) -> dict[str, Any] | None:
+    idx = _dev_idx(device)
+    ws = _WS_MEGA_P_QSA.get(idx)
+    if ws is None or ws["max_tokens"] < min_tokens or ws["max_groups"] < min_groups:
+        if _is_capturing():
+            return None
+        cap_t = max(min_tokens, 8192, ws["max_tokens"] if ws is not None else 0)
+        cap_g = max(min_groups, 1280, ws["max_groups"] if ws is not None else 0)
+        ws = {
+            "max_tokens": cap_t,
+            "max_groups": cap_g,
+            "q_int8_flat": torch.empty((2 * cap_t * 8 * 256,), dtype=torch.int8, device=device),
+            "q_scale_flat": torch.empty((2 * cap_t * 8,), dtype=torch.float32, device=device),
+            "union_meta": torch.empty((cap_g, 32), dtype=torch.int32, device=device),
+            "union_phys_bid": torch.empty((cap_g, 3072), dtype=torch.int32, device=device),
+            "union_log_bid": torch.empty((cap_g, 3072), dtype=torch.int32, device=device),
+            "union_blk_mask": torch.empty((cap_g, 3072), dtype=torch.uint16, device=device),
+            "ws_k": torch.empty((24, 3, 256, 256), dtype=torch.int8, device=device),
+            "ws_v": torch.empty((24, 3, 256, 256), dtype=torch.int8, device=device),
+            "ws_ks": torch.empty((24, 3, 256), dtype=torch.float32, device=device),
+            "ws_s_flat": torch.empty((24 * 3 * 128 * 256,), dtype=torch.int32, device=device),
+            "ws_p_flat": torch.empty((24 * 3 * 128 * 256,), dtype=torch.int8, device=device),
+            "ws_o_flat": torch.empty((24 * 3 * 128 * 256,), dtype=torch.int32, device=device),
+        }
+        _WS_MEGA_P_QSA[idx] = ws
+    return ws
+
+
+def can_use_mega_p_qsa(
+    layer: Any,
+    main_metadata: Any,
+    raw_metadata: Any,
+    kv_cache: tuple[torch.Tensor, ...],
+    num_tokens: int,
+) -> bool:
+    if not is_mega_p_qsa_enabled() or _is_capturing() or num_tokens <= 0:
+        return False
+    if _get_mega_p_qsa_ext() is None:
+        return False
+    if (
+        layer.num_heads != 16
+        or layer.num_kv_heads != 2
+        or layer.head_dim != 256
+        or getattr(layer, "is_mtp_qsa", False)
+        or getattr(layer, "q_rot", None) is not None
+        or len(kv_cache) != 3
+        or kv_cache[0].dtype != torch.int8
+        or kv_cache[0].ndim != 4
+        or kv_cache[0].shape[1:] != (2, 128, 256)
+    ):
+        return False
+    seq_lens = getattr(raw_metadata, "seq_lens", None)
+    qsl = getattr(raw_metadata, "query_start_loc", None)
+    lpos = getattr(raw_metadata, "logical_positions", None)
+    bt = getattr(main_metadata, "block_table", None)
+    if seq_lens is None or qsl is None or lpos is None or bt is None:
+        return False
+    num_reqs = int(seq_lens.numel())
+    if num_reqs <= 0 or num_reqs > 255 or qsl.numel() < num_reqs + 1 or bt.shape[1] > 1088:
+        return False
+    return True
+
+
+def get_mega_p_qsa_q_buffers(device: torch.device, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    G = get_mega_p_qsa_group_size()
+    ws = _get_ws_mega_p_qsa(device, num_tokens, (num_tokens + G - 1) // G + 64)
+    if ws is None:
+        return None
+    q_i8 = ws["q_int8_flat"][: 2 * num_tokens * 8 * 256].view(2, num_tokens, 8, 256)
+    q_sc = ws["q_scale_flat"][: 2 * num_tokens * 8].view(2, num_tokens, 8)
+    return q_i8, q_sc
+
+
+def try_mega_p_qsa_c8(
+    layer: Any,
+    q_int8_kh: torch.Tensor,
+    q_scale_kh: torch.Tensor,
+    kv_cache: tuple[torch.Tensor, ...],
+    compact_indices: torch.Tensor,
+    main_metadata: Any,
+    raw_metadata: Any,
+    output: torch.Tensor,
+    gate: torch.Tensor | None = None,
+) -> tuple[bool, bool]:
+    """Wave-9 Mega-P-QSA Direct INT8-C8 Prefill Attention (replaces GBSA + all 13 Stock glue kernels)."""
+    ext = _get_mega_p_qsa_ext()
+    if ext is None:
+        return False, False
+    num_tokens = int(q_int8_kh.shape[1])
+    seq_lens = raw_metadata.seq_lens
+    num_reqs = int(seq_lens.numel())
+    G = get_mega_p_qsa_group_size()
+    max_groups = (num_tokens + G - 1) // G + num_reqs
+    ws = _get_ws_mega_p_qsa(q_int8_kh.device, num_tokens, max_groups)
+    if ws is None:
+        return False, False
+
+    v_scale = getattr(layer, "_w9_v_scale_f32", None)
+    if v_scale is None:
+        v_scale = layer.fa_v.scale.detach().float().contiguous()
+        layer._w9_v_scale_f32 = v_scale
+
+    k_cache, v_cache, k_scales = kv_cache[0], kv_cache[1], kv_cache[2]
+    if k_scales.ndim == 4 and k_scales.shape[-1] == 1:
+        k_scales = k_scales.squeeze(-1)
+
+    bt_i32 = w9.meta(main_metadata.block_table)
+    comp_i32 = compact_indices if compact_indices.dtype == torch.int32 else compact_indices.to(torch.int32)
+    qsl_i32 = w9.meta(raw_metadata.query_start_loc[: num_reqs + 1])
+    lpos_i32 = w9.meta(raw_metadata.logical_positions[:num_tokens])
+    sl_i32 = w9.meta(seq_lens)
+
+    has_gate = 0
+    gate_arg = _get_empty_bf16(q_int8_kh.device)
+    if (
+        gate is not None
+        and is_qsa_gate_fused_enabled()
+        and gate.dtype == torch.bfloat16
+        and gate.is_contiguous()
+        and gate.shape[0] >= num_tokens
+    ):
+        has_gate = 1
+        gate_arg = gate[:num_tokens]
+
+    M_pad = max(16, G * 8)
+    ws_s = ws["ws_s_flat"][: 24 * 3 * M_pad * 256].view(24, 3, M_pad, 256)
+    ws_p = ws["ws_p_flat"][: 24 * 3 * M_pad * 256].view(24, 3, M_pad, 256)
+    ws_o = ws["ws_o_flat"][: 24 * 3 * M_pad * 256].view(24, 3, M_pad, 256)
+
+    ext.mega_p_qsa_v16_run(
+        q_int8_kh,
+        q_scale_kh,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scale,
+        comp_i32,
+        bt_i32,
+        qsl_i32,
+        lpos_i32,
+        sl_i32,
+        ws["union_meta"][:max_groups],
+        ws["union_phys_bid"][:max_groups],
+        ws["union_log_bid"][:max_groups],
+        ws["union_blk_mask"][:max_groups],
+        ws["ws_k"],
+        ws["ws_v"],
+        ws["ws_ks"],
+        ws_s,
+        ws_p,
+        ws_o,
+        output[:num_tokens],
+        G,
+        1,
+        gate_arg,
+        has_gate,
+        0,
+    )
+    if output.shape[0] > num_tokens:
+        output[num_tokens:].zero_()
+    logger.info_once(
+        "Wave-9 Mega-P-QSA Direct INT8-C8 ACTIVE (T=%d, B=%d, G=%d, has_gate=%d, GBSA bypassed!)",
+        num_tokens, num_reqs, G, has_gate,
+    )
+    return True, bool(has_gate)
 
 
 def try_mega_qli_preprep(
@@ -1692,7 +1935,6 @@ def try_mega_qli_preprep(
     if compressed_slot_mapping is None:
         cslots_i64 = w9.meta(cmp_metadata.slot_mapping[:T], torch.int64)
     else:
-        # A scratch mapping may be rewritten between layers.
         cslots_i64 = compressed_slot_mapping[:T].to(torch.int64).contiguous()
 
     _, _, _, d_i64 = _get_w5_dummies(dev)

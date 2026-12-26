@@ -32,6 +32,13 @@ struct GdnMegaVerifyParams {
     float norm_eps;
     int64_t state_slot_stride;
     int64_t replay_slot_stride;
+    int64_t q_row_stride;
+    int64_t k_row_stride;
+    int64_t v_row_stride;
+    int64_t z_row_stride;
+    int64_t out_row_stride;
+    int64_t a_row_stride;
+    int64_t b_row_stride;
     uint64_t ws_p_addr;
     uint64_t ws_y_addr;
     uint64_t ffts_addr;
@@ -440,8 +447,15 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
     const uint32_t subId = AscendC::GetSubBlockIdx();
     const uint32_t aicNum = AscendC::GetBlockNum();
     const int64_t wsBase = static_cast<int64_t>(aicId) * AIC_WS_ELEMS;
-    const int64_t stride_qk = static_cast<int64_t>(p.H_k) * HD;
-    const int64_t stride_vo = static_cast<int64_t>(p.H_v) * HD;
+    const int64_t stride_q   = p.q_row_stride;
+    const int64_t stride_k   = p.k_row_stride;
+    const int64_t stride_v   = p.v_row_stride;
+    const int64_t stride_z   = p.z_row_stride;
+    const int64_t stride_out = p.out_row_stride;
+    const int64_t stride_a   = p.a_row_stride;
+    const int64_t stride_b   = p.b_row_stride;
+    const int32_t ab_ub_stride_a = (stride_a == p.H_v) ? p.H_v : ((p.H_v + 15) & (~15));
+    const int32_t ab_ub_stride_b = (stride_b == p.H_v) ? p.H_v : ((p.H_v + 15) & (~15));
     const bool skip_p_write = (pair_shares_k && subId == 1);
 
     const auto ev_out_mte3 = pipe.AllocEventID<AscendC::HardEvent::MTE3_V>();
@@ -607,8 +621,8 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
                 AscendC::Cast(outBf16, outF32, AscendC::RoundMode::CAST_RINT, qlen * HD);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::DataCopyParams cpOut{static_cast<uint16_t>(qlen), (HD * 2) / 32, 0, static_cast<uint16_t>(((stride_vo - HD) * 2) / 32)};
-                AscendC::DataCopy(gOut[static_cast<int64_t>(bos) * stride_vo + static_cast<int64_t>(i_h) * HD], outBf16, cpOut);
+                AscendC::DataCopyParams cpOut{static_cast<uint16_t>(qlen), (HD * 2) / 32, 0, static_cast<uint16_t>(((stride_out - HD) * 2) / 32)};
+                AscendC::DataCopy(gOut[static_cast<int64_t>(bos) * stride_out + static_cast<int64_t>(i_h) * HD], outBf16, cpOut);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev_out_mte3);
                 has_out_mte3 = true;
             }
@@ -626,25 +640,35 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         // ---- Phase 1: Bulk DMA load Q, K, V, Z, a, b + PREFETCH next_pair's S0 & prev_replay! ----
         prefetch_commit_task((pair + static_cast<int32_t>(aicNum)) * 2 + static_cast<int32_t>(subId));
         {
-            AscendC::DataCopyParams cpQK{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_qk - HD) * 2) / 32), 0};
-            int64_t qkOff = static_cast<int64_t>(bos) * stride_qk + static_cast<int64_t>(i_k) * HD;
-            AscendC::DataCopy(qBf16, gQ[qkOff], cpQK);
-            AscendC::DataCopy(kBf16, gK[qkOff], cpQK);
+            AscendC::DataCopyParams cpQ{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_q - HD) * 2) / 32), 0};
+            AscendC::DataCopyParams cpK{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_k - HD) * 2) / 32), 0};
+            AscendC::DataCopy(qBf16, gQ[static_cast<int64_t>(bos) * stride_q + static_cast<int64_t>(i_k) * HD], cpQ);
+            AscendC::DataCopy(kBf16, gK[static_cast<int64_t>(bos) * stride_k + static_cast<int64_t>(i_k) * HD], cpK);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-            // Bulk DMA load a[bos..eos-1, H_v] & b[bos..eos-1, H_v] (zero scalar GM stalls!)
-            const int32_t ab_elems = qlen * p.H_v;
-            AscendC::DataCopyExtParams cpAB{1, static_cast<uint32_t>(ab_elems * 2), 0, 0, 0};
+            // Bulk DMA load a[bos..eos-1, H_v] & b[bos..eos-1, H_v] (supports native 2D strided views!)
             AscendC::DataCopyPadExtParams<uint16_t> padAB{false, 0, 0, 0};
-            AscendC::DataCopyPad(abU16[0], gA[static_cast<int64_t>(bos) * p.H_v], cpAB, padAB);
-            AscendC::DataCopyPad(abU16[MAX_L * 64], gB[static_cast<int64_t>(bos) * p.H_v], cpAB, padAB);
+            if (stride_a == p.H_v) {
+                AscendC::DataCopyExtParams cpA{1, static_cast<uint32_t>(qlen * p.H_v * 2), 0, 0, 0};
+                AscendC::DataCopyPad(abU16[0], gA[static_cast<int64_t>(bos) * stride_a], cpA, padAB);
+            } else {
+                AscendC::DataCopyExtParams cpA{static_cast<uint16_t>(qlen), static_cast<uint32_t>(p.H_v * 2), static_cast<uint32_t>((stride_a - p.H_v) * 2), 0, 0};
+                AscendC::DataCopyPad(abU16[0], gA[static_cast<int64_t>(bos) * stride_a], cpA, padAB);
+            }
+            if (stride_b == p.H_v) {
+                AscendC::DataCopyExtParams cpB{1, static_cast<uint32_t>(qlen * p.H_v * 2), 0, 0, 0};
+                AscendC::DataCopyPad(abU16[MAX_L * 64], gB[static_cast<int64_t>(bos) * stride_b], cpB, padAB);
+            } else {
+                AscendC::DataCopyExtParams cpB{static_cast<uint16_t>(qlen), static_cast<uint32_t>(p.H_v * 2), static_cast<uint32_t>((stride_b - p.H_v) * 2), 0, 0};
+                AscendC::DataCopyPad(abU16[MAX_L * 64], gB[static_cast<int64_t>(bos) * stride_b], cpB, padAB);
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
 
-            AscendC::DataCopyParams cpVO{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_vo - HD) * 2) / 32), 0};
-            int64_t voOff = static_cast<int64_t>(bos) * stride_vo + static_cast<int64_t>(i_h) * HD;
-            AscendC::DataCopy(vBf16, gV[voOff], cpVO);
+            AscendC::DataCopyParams cpV{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_v - HD) * 2) / 32), 0};
+            AscendC::DataCopy(vBf16, gV[static_cast<int64_t>(bos) * stride_v + static_cast<int64_t>(i_h) * HD], cpV);
             if (p.use_gated_norm) {
-                AscendC::DataCopy(zBf16, gZ[voOff], cpVO);
+                AscendC::DataCopyParams cpZ{static_cast<uint16_t>(qlen), (HD * 2) / 32, static_cast<uint16_t>(((stride_z - HD) * 2) / 32), 0};
+                AscendC::DataCopy(zBf16, gZ[static_cast<int64_t>(bos) * stride_z + static_cast<int64_t>(i_h) * HD], cpZ);
                 if (p.norm_w_per_head) {
                     AscendC::DataCopy(wBf16, gNormW[static_cast<int64_t>(i_h) * HD], HD);
                 }
@@ -742,12 +766,12 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
             float dt_b = biasF32.GetValue(i_h);
             float x_arr[MAX_L], bx_arr[MAX_L];
             for (int32_t t = 0; t < qlen; ++t) {
-                float x = bf16_to_f32(pAb[t * p.H_v + i_h]) + dt_b;
+                float x = bf16_to_f32(pAb[t * ab_ub_stride_a + i_h]) + dt_b;
                 float bx = p.softplus_beta * x;
                 x_arr[t] = x;
                 bx_arr[t] = bx;
                 redF32.SetValue(t, (bx <= p.softplus_threshold) ? bx : 0.0f);
-                redF32.SetValue(8 + t, -bf16_to_f32(pAb[MAX_L * 64 + t * p.H_v + i_h]));
+                redF32.SetValue(8 + t, -bf16_to_f32(pAb[MAX_L * 64 + t * ab_ub_stride_b + i_h]));
             }
             for (int32_t t = qlen; t < static_cast<int32_t>(MAX_L); ++t) {
                 redF32.SetValue(t, 0.0f);
@@ -891,8 +915,8 @@ extern "C" __global__ __aicore__ void gdn_mega_verify_kernel(
         AscendC::Cast(outBf16, outF32, AscendC::RoundMode::CAST_RINT, qlen * HD);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::DataCopyParams cpOut{static_cast<uint16_t>(qlen), (HD * 2) / 32, 0, static_cast<uint16_t>(((stride_vo - HD) * 2) / 32)};
-        AscendC::DataCopy(gOut[static_cast<int64_t>(bos) * stride_vo + static_cast<int64_t>(i_h) * HD], outBf16, cpOut);
+        AscendC::DataCopyParams cpOut{static_cast<uint16_t>(qlen), (HD * 2) / 32, 0, static_cast<uint16_t>(((stride_out - HD) * 2) / 32)};
+        AscendC::DataCopy(gOut[static_cast<int64_t>(bos) * stride_out + static_cast<int64_t>(i_h) * HD], outBf16, cpOut);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev_out_mte3);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev_out_mte3_mte2);
         has_out_mte3 = true;
