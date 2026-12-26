@@ -1,0 +1,5 @@
+pr: 12
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can pack sparse indices on AIV and retain native GDN prefill for low batch sizes.

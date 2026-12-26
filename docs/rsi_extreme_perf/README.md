@@ -10,6 +10,7 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 |[#9](https://github.com/Nothing-98/vllm-ascend/pull/9)|[W1 · MTP 裁剪、HC、ReplaySSM 和 QSA V12](STAGE1_WAVE1.md)|28586.5|25168.9|215218.3|C68 · 3592.1 / 19.7|C42 · 2371.2 / 16.8|85.86%|
 |[#10](https://github.com/Nothing-98/vllm-ascend/pull/10)|[W2 · HC 84 层、QSA V13 与 P18.5](STAGE2_WAVE2.md)|29842.3|27018.7|229525.8|C76 · 3941.5 / 19.9|C48 · 3017.3 / 17.5|87.88%|
 |[#11](https://github.com/Nothing-98/vllm-ascend/pull/11)|[W3 · Lite-EP2、Unpermute 与分片词表头](STAGE3_WAVE3.md)|30054.6|27317.9|231768.6|C88 · 4601.7 / 19.2|C48 · 3273.4 / 15.4|85.35%|
+|[#12](https://github.com/Nothing-98/vllm-ascend/pull/12)|[W4 · QSA V14 索引打包与 KV 扩容](STAGE4_WAVE4.md)|30481.1|27538.9|233765.0|C88 · 4773.2 / 19.3|C50 · 3561.7 / 16.0|86.87%|
 
 ### 基线
 
@@ -36,6 +37,14 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 - D128 · 待双秩验收
 
 ### Wave-3
+
+- P16 · 待双秩验收
+- P128 · 待双秩验收
+- P128_PC90 · 待双秩验收
+- D16 · 待双秩验收
+- D128 · 待双秩验收
+
+### Wave-4
 
 - P16 · 待双秩验收
 - P128 · 待双秩验收
