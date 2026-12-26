@@ -1,0 +1,5 @@
+pr: 13
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can split GDN prefill and offload cold sparse pages for long contexts.
