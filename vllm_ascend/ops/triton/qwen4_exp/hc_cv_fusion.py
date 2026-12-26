@@ -595,7 +595,7 @@ def decode_cv_run(
     norm_cv(x, b, i, scale, ar.y[:m], m_merge=m_merge)
     down_splitk8_24core(ar.y, down_nd, ar.partial, m, write_inj=write_inj)
     reduce8_act_2d(ar.partial, ar.a[:m], inj, m, write_inj=write_inj)
-    if m > 128:
+    if m > 192:
         up_gate_mix_mb(ar.a[:m], u_int32, ar.y[:m], ar.w_ring, out, lo=0, m=m, bm=128, bn_c=64)
     else:
         ut_use = ut_nz if (ut_nz is not None and ut_nz.numel() > 0 and (m <= 96 or ut_nd is None or ut_nd.numel() == 0)) else ut_nd

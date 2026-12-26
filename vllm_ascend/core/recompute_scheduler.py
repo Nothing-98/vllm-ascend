@@ -1235,6 +1235,8 @@ class RecomputeScheduler(Scheduler):
             self._update_after_schedule(scheduler_output)
         if getattr(self, "_enable_diagnostics", False):
             print_scheduler_summary(self, scheduler_output)
+        if _os42.getenv("S42") == "1":
+            hs42.schedule(self, scheduler_output)
         return scheduler_output
 
     def update_from_output(
@@ -1242,6 +1244,8 @@ class RecomputeScheduler(Scheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if _os42.getenv("S42") == "1":
+            hs42.receive(self, scheduler_output, model_runner_output)
         outputs = super().update_from_output(
             scheduler_output,
             model_runner_output,
@@ -1282,3 +1286,7 @@ class AsyncDyntraLBRecomputeScheduler(
     AsyncRecomputeScheduler,
 ):
     pass
+
+import os as _os42
+if _os42.getenv("S42") == "1":
+    import s42_live as hs42
