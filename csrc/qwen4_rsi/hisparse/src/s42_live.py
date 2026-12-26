@@ -4,10 +4,9 @@ from pathlib import Path
 from handoff import Ack
 from protocol45 import Transfers,attach
 EN=os.environ.get('S42')=='1'
-LIMIT=int(os.getenv('S42_LIMIT','32'))  # parameterized hot mirrors.
-HOT=int(os.getenv('S42_HOT','4096'))
-MAX_DEMOTE=int(os.getenv('S42_MAX_DEMOTE','4'))
-STATE_STRIDE=16384+3*(HOT+16)
+LIMIT=int(os.environ.get('S42_LIMIT', '40'))  # <=42; QLI sides stay fixed 43*PAGES for gather29.so
+MAX_DEMOTE=int(os.environ.get('S42_MAX_DEMOTE', '4'))
+SK_MODE=os.environ.get('S42_SK_MODE', 'sk3').lower()
 PAGES=1088
 live=None
 
@@ -46,7 +45,7 @@ def schedule(s,out):
 def receive(s,out,result):
     if EN and hasattr(s,'s42'):
         count=s.s42.receive(s,out,result)
-        for _ in range(count//50):print('S42 ACK blocks',50,'seq',s.processed_step_seq+1,'owners',len(s.s42.retired),flush=True)
+        for _ in range(count//56):print('S42 ACK blocks',56,'seq',s.processed_step_seq+1,'owners',len(s.s42.retired),flush=True)
 def init(r,cfg):
     global live
     if EN:
@@ -82,11 +81,11 @@ class Live:
         self.slot=torch.zeros(65536,dtype=torch.int32,device='npu')
         self.hot=torch.full_like(self.slot,-1)
         self.ql={};self.main={};self.stepnum=0
-        self.sides=torch.zeros((11,(LIMIT+1)*PAGES,32,1,132),dtype=torch.int8,device='npu')
+        self.sides=torch.zeros((11,43*PAGES,32,1,132),dtype=torch.int8,device='npu')
         self.logical=torch.arange(PAGES,dtype=torch.int32,device='npu')
         self.initial=empty(1).npu()
-        self.lib=C.CDLL(f'/pd-run/lib/stable51_h{HOT}.so')
-        self.split=C.CDLL(f'/pd-run/lib/split51_h{HOT}.so')
+        self.lib=C.CDLL('/pd-run/lib/gather29.so')
+        self.split=C.CDLL('/pd-run/lib/prep29.so' if (SK_MODE=='sk1' or os.path.exists('/pd-run/sk1')) else '/pd-run/lib/tail29.so')
         self.prep=self.split.run_prepare
         self.fn=self.split.run_attn
         self.fn.argtypes=[C.c_void_p,C.POINTER(C.c_void_p)]+[C.c_int]*4+[C.c_float]+[C.c_int]*6
@@ -96,7 +95,7 @@ class Live:
             op.argtypes=[C.c_void_p,C.POINTER(C.c_void_p)]+[C.c_int]*n
         self.eng=[]
         for j in range(11):
-            e=Engine(LIMIT,4,r=16640,d=16000)
+            e=Engine(LIMIT,4,r=14720,d=17920)
             e.keys=torch.empty((64,4,512),dtype=torch.int32,device='npu')
             e.ids=torch.empty_like(e.keys)
             e.count=torch.zeros((64,8),dtype=torch.int32,device='npu')
@@ -112,7 +111,7 @@ class Live:
         for _ in range(2):
             pinned=torch.empty((128,PAGES),dtype=torch.int32,pin_memory=True)
             self.banks.append([pinned,pinned.numpy(),torch.empty_like(pinned,device="npu"),[None]*128,0])
-        self.mirror=C.CDLL(f'/pd-run/lib/mirror51_h{HOT}.so').mirror
+        self.mirror=C.CDLL('/pd-run/lib/mirror29.so').mirror
         self.mirror.restype=None
         self.mirror.argtypes=[C.c_void_p,C.POINTER(C.c_void_p)]+[C.c_int]*4
         self.gather_stream=N.Stream()
@@ -121,7 +120,7 @@ class Live:
         self.copies={};self.switched={};self.retired=[]
         self.trapped={}
         self.finish_check=None
-        print('S42 init',os.getpid(),grp,'LIMIT',LIMIT,'HOT',HOT,'MAX_DEMOTE',MAX_DEMOTE,flush=True)
+        print('S42 init',os.getpid(),grp,'LIMIT',LIMIT,'MAX_DEMOTE',MAX_DEMOTE,'SK_MODE',SK_MODE,'COLD_BLOCKS',56,flush=True)
     def note(self,*args):
         if args not in self.seen:
             print('S42',*args,flush=True)
@@ -269,7 +268,11 @@ class Live:
         cached=sch.scheduled_cached_reqs
         for rid,delta in zip(cached.req_ids,cached.new_block_ids):
             if delta is not None and rid in self.byreq:self.byreq[rid][1].extend(delta[self.g])
-        for ack in getattr(sch,'s38_moves',()):
+        moves=getattr(sch,'s38_moves',())
+        if moves:
+            fresh=sum(a.req not in self.demoted and (a.req,a.generation) not in self.copies for a in moves)
+            if fresh:print('S52 fresh',fresh,'moves',len(moves),flush=True)
+        for ack in moves:
             if ack.req not in sch.num_scheduled_tokens:raise RuntimeError('stale move')
             key=(ack.req,ack.generation)
             if ack.req in self.demoted:
@@ -278,13 +281,13 @@ class Live:
                     del self.switched[key]
                 continue
             row,blocks=self.byreq[ack.req]
-            if tuple(blocks[52:102])!=ack.old:raise RuntimeError('physical id drift')
+            if tuple(blocks[46:102])!=ack.old:raise RuntimeError('physical id drift')
             if key not in self.copies:
                 import time
                 t0=time.perf_counter()
                 slot=min(set(range(LIMIT))-set(self.demoted.values())-{x[0] for x in self.copies.values()})
                 # All 11 QLI copies have been made at admission. The only later
-                # writes are the tail updates, outside the 500 sealed subpages.
+                # writes are the tail updates, outside the 560 sealed subpages.
                 self.mirror_stream.wait_stream(N.current_stream())
                 with N.stream(self.mirror_stream):
                     idx=self.indices(ack.old,1)
@@ -302,17 +305,17 @@ class Live:
             self.map_value(self.hot,blocks[0]*10,slot)
             table=r.block_tables.block_tables[self.g]
             row_idx=r.req_states.req_id_to_index[ack.req]
-            table.stage_write(row_idx,52,[0]*50)
-            blocks[52:102]=[0]*50
+            table.stage_write(row_idx,46,[0]*56)
+            blocks[46:102]=[0]*56
             self.demoted[ack.req]=slot
             if self.finish_check is None:self.finish_check=(None,[])
             self.finish_check[1].append(ack)
             print('S42 changed',ack.seq,slot,row,'wait_steps',self.stepnum-start,'enqueue_ms',enqueue,flush=True)
     def pack_cold(self,slot,idx):
-        assert len(idx)==500 and len(self.main)==11 and 0<=slot<LIMIT
+        assert len(idx)==560 and len(self.main)==11 and 0<=slot<LIMIT
         stream=self.mirror_stream.npu_stream
         for k,v,ks,j in self.main.values():
             e=self.eng[j]
-            assert e.state.stride(0)==STATE_STRIDE and e.stride==4224
-            p=(C.c_void_p*7)(k.data_ptr(),v.data_ptr(),ks.data_ptr(),idx.data_ptr(),e.pool.ptr+slot*16000*4224,self.initial.data_ptr(),e.state.data_ptr()+slot*(STATE_STRIDE*2))
+            assert e.state.stride(0)==27696 and e.stride==4224
+            p=(C.c_void_p*7)(k.data_ptr(),v.data_ptr(),ks.data_ptr(),idx.data_ptr(),e.pool.ptr+slot*17920*4224,self.initial.data_ptr(),e.state.data_ptr()+slot*55392)
             self.mirror(stream,p,k.stride(0),k.stride(1),ks.stride(0),ks.stride(1))

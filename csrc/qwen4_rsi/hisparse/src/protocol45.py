@@ -38,9 +38,9 @@ class Transfers:
         for req in eligible:
             if req not in out.num_scheduled_tokens or req in self.pending or req in self.retired:continue
             pages=manager.req_to_blocks.get(req,())
-            if len(pages)<103 or any(p.is_null or p.ref_cnt!=1 for p in pages[52:102]):continue
-            keep=pages[52:102]
-            ack=Ack(req,seq,self.group,52,tuple(p.block_id for p in keep),seq)
+            if len(pages)<103 or any(p.is_null or p.ref_cnt!=1 for p in pages[46:102]):continue
+            keep=pages[46:102]
+            ack=Ack(req,seq,self.group,46,tuple(p.block_id for p in keep),seq)
             manager.block_pool.touch(keep)
             self.pins[req,seq]=keep
             self.pending[req]=ack

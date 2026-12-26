@@ -1,7 +1,6 @@
 from pool import *
 from pathlib import Path
-import os as _os_hnd
-D,H,T=16384,int(_os_hnd.getenv('S42_HOT','4096')),2048
+D,H,T=18432,3072,2048
 L=H+16
 lib=C.CDLL(str(Path(__file__).resolve().parents[1]/'lib/hnd.so'))
 for f,n in [(lib.resolve,4),(lib.gather,5)]:
@@ -16,7 +15,7 @@ def empty(b):
     return a
 class Engine:
     # One immutable host mirror + one private mutable request bank per layer.
-    def __init__(self,b,g=4,r=16384,d=D,stride=4224,banks=2,parts=1,nz=True):
+    def __init__(self,b,g=4,r=14720,d=17920,stride=4224,banks=2,parts=1,nz=True):
         assert 1<=b<=64 and g in (1,4) and 0<d<=D and r%32==0 and 0<=r and r+d<=32768
         assert banks in (1,2,4,6,8) and 1<=parts<=48 and stride in (4128,4224)
         assert not nz or stride==4224
