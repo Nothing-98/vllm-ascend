@@ -11,6 +11,7 @@ struct GdnMegaVerifyParams {
     int32_t use_qk_l2norm;
     int32_t use_gated_norm;
     int32_t norm_w_per_head;
+    int32_t use_lazy_commit;
     float scale;
     float softplus_beta;
     float softplus_threshold;
@@ -27,7 +28,7 @@ void launch_gdn_mega_verify(
     void* a_log, void* a, void* b, void* dt_bias,
     void* q, void* k, void* v, void* state, void* replay,
     void* qsl, void* sidx, void* z, void* norm_w, void* out,
-    void* ws_p, void* ws_y,
+    void* ws_p, void* ws_y, void* prev_acc,
     GdnMegaVerifyParams p);
 
 void run_gdn_mega_verify(
@@ -54,7 +55,9 @@ void run_gdn_mega_verify(
     int64_t norm_w_per_head,
     double softplus_beta,
     double softplus_threshold,
-    double norm_eps)
+    double norm_eps,
+    c10::optional<torch::Tensor> prev_acc_opt = c10::nullopt,
+    int64_t use_lazy_commit = 0)
 {
     GdnMegaVerifyParams p{};
     p.B = static_cast<int32_t>(sidx.size(0));
@@ -65,6 +68,8 @@ void run_gdn_mega_verify(
     p.use_qk_l2norm = static_cast<int32_t>(use_qk_l2norm);
     p.use_gated_norm = static_cast<int32_t>(use_gated_norm);
     p.norm_w_per_head = static_cast<int32_t>(norm_w_per_head);
+    p.use_lazy_commit = static_cast<int32_t>(use_lazy_commit && prev_acc_opt.has_value());
+    void* prev_acc_ptr = (p.use_lazy_commit) ? prev_acc_opt->data_ptr() : nullptr;
     p.scale = static_cast<float>(scale);
     p.softplus_beta = static_cast<float>(softplus_beta);
     p.softplus_threshold = static_cast<float>(softplus_threshold);
@@ -85,9 +90,20 @@ void run_gdn_mega_verify(
         a_log.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
         q.data_ptr(), k.data_ptr(), v.data_ptr(), state.data_ptr(), replay.data_ptr(),
         qsl.data_ptr(), sidx.data_ptr(), z_ptr, w_ptr, out.data_ptr(),
-        ws_p.data_ptr(), ws_y.data_ptr(), p);
+        ws_p.data_ptr(), ws_y.data_ptr(), prev_acc_ptr, p);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("run_gdn_mega_verify", &run_gdn_mega_verify, "WP-N1 Mega-GDN-Verify (Rank-L Woodbury Cube-MIX + Fused RMSNormGated)");
+    m.def("run_gdn_mega_verify", &run_gdn_mega_verify, "WP-N1 Mega-GDN-Verify V3 (Lazy Commit-in-Verify)",
+          py::arg("a_log"), py::arg("a"), py::arg("b"), py::arg("dt_bias"),
+          py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("state"), py::arg("replay"),
+          py::arg("qsl"), py::arg("sidx"),
+          py::arg("z"), py::arg("norm_w"), py::arg("out"),
+          py::arg("ws_p"), py::arg("ws_y"),
+          py::arg("scale"), py::arg("null_block_id"),
+          py::arg("use_qk_l2norm"), py::arg("use_gated_norm"), py::arg("norm_w_per_head"),
+          py::arg("softplus_beta"), py::arg("softplus_threshold"), py::arg("norm_eps"),
+          py::arg("prev_acc") = c10::nullopt,
+          py::arg("use_lazy_commit") = 0);
 }
