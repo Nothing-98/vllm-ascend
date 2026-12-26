@@ -55,6 +55,103 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_across_dp_group
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
+
+# === WAVE3 TRACK-N: Same-Card Dual-Die Fabric VMM Lite-EP2 + P-Side FusedMoeUnpermute ===
+import importlib.util as _w3_ilu
+import os as _w3_os
+
+_LITE_EP2_STATE = None
+_LITE_EP2_FAILED = False
+_FUSED_UNPERM_MOD = None
+_FUSED_UNPERM_TRIED = False
+
+
+def _get_lite_ep2_enabled() -> bool:
+    return _w3_os.environ.get("VLLM_ASCEND_LITE_EP2", "0").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _get_fused_unperm_enabled() -> bool:
+    return _w3_os.environ.get("VLLM_ASCEND_FUSED_UNPERMUTE", "0").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _ensure_fused_unpermute():
+    global _FUSED_UNPERM_MOD, _FUSED_UNPERM_TRIED
+    if _FUSED_UNPERM_TRIED:
+        return _FUSED_UNPERM_MOD
+    _FUSED_UNPERM_TRIED = True
+    if not _get_fused_unperm_enabled():
+        return None
+    build_root = _w3_os.environ.get("VLLM_ASCEND_MEGA_BUILD_ROOT", "/workspace/build_r369")
+    so_path = _w3_os.path.join(build_root, "fused_unpermute", "fused_moe_unpermute_ext.so")
+    if not _w3_os.path.isfile(so_path):
+        return None
+    try:
+        spec = _w3_ilu.spec_from_file_location("fused_moe_unpermute_ext", so_path)
+        mod = _w3_ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _FUSED_UNPERM_MOD = mod
+        print(f"[WAVE3] Loaded FusedMoeUnpermute from {so_path}", flush=True)
+    except Exception as exc:
+        print(f"[WAVE3] FusedMoeUnpermute load failed ({exc}), falling back to stock", flush=True)
+        _FUSED_UNPERM_MOD = None
+    return _FUSED_UNPERM_MOD
+
+
+def _ensure_lite_ep2_state(ep_rank_id: int, ep_world_size: int, device: torch.device):
+    global _LITE_EP2_STATE, _LITE_EP2_FAILED
+    if _LITE_EP2_STATE is not None:
+        return _LITE_EP2_STATE
+    if _LITE_EP2_FAILED or ep_world_size != 2 or not _get_lite_ep2_enabled():
+        return None
+    build_root = _w3_os.environ.get("VLLM_ASCEND_MEGA_BUILD_ROOT", "/workspace/build_r369")
+    so_path = _w3_os.path.join(build_root, "lite_ep2", "lite_ep2_ext.so")
+    if not _w3_os.path.isfile(so_path):
+        print(f"[WAVE3] Lite-EP2 .so missing at {so_path}", flush=True)
+        _LITE_EP2_FAILED = True
+        return None
+    try:
+        spec = _w3_ilu.spec_from_file_location("lite_ep2_ext", so_path)
+        ext = _w3_ilu.module_from_spec(spec)
+        spec.loader.exec_module(ext)
+
+        my_dev = int(torch.npu.current_device())
+        slab_size = 16 * 1024 * 1024
+        ws_size = 2 * 1024 * 1024
+
+        mc2_grp = get_mc2_group()
+        local_va, my_handle = ext.vmm_alloc_and_export(my_dev, slab_size)
+        gathered = [None, None]
+        torch.distributed.all_gather_object(gathered, (my_dev, my_handle), group=mc2_grp.cpu_group)
+        peer_rank = 1 - ep_rank_id
+        peer_dev, peer_handle = gathered[peer_rank]
+        rc_peer = ext.enable_peer(int(peer_dev))
+        peer_va = ext.vmm_import_and_map(slab_size, peer_handle)
+        local_ws = torch.zeros(ws_size, dtype=torch.uint8, device=device)
+        empty_u8 = torch.empty(0, dtype=torch.uint8, device=device)
+        torch.npu.synchronize()
+
+        _LITE_EP2_STATE = {
+            "ext": ext,
+            "local_va": int(local_va),
+            "peer_va": int(peer_va),
+            "local_ws": local_ws,
+            "empty_u8": empty_u8,
+            "nblk": int(_w3_os.environ.get("VLLM_ASCEND_LITE_EP2_NBLK", "48")),
+            "rank": int(ep_rank_id),
+            "logged": False,
+        }
+        print(
+            f"[WAVE3] Lite-EP2 Fabric VMM ready: rank={ep_rank_id} my_dev={my_dev} peer_dev={peer_dev} "
+            f"peer_rc={rc_peer} local_va={hex(local_va)} peer_va={hex(peer_va)} nblk={_LITE_EP2_STATE['nblk']}",
+            flush=True,
+        )
+        return _LITE_EP2_STATE
+    except Exception as exc:
+        print(f"[WAVE3] Lite-EP2 init failed ({exc}), falling back to MC2", flush=True)
+        _LITE_EP2_FAILED = True
+        return None
+# === END WAVE3 TRACK-N HELPERS ===
+
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 _MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
@@ -257,6 +354,90 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         token_dispatch_input: MoETokenDispatchInput,
     ):
         kwargs_mc2 = self.get_dispatch_mc2_kwargs(token_dispatch_input)
+        _hs = kwargs_mc2["x"]
+        _ids = kwargs_mc2["expert_ids"]
+        if (
+            self.ep_world_size == 2
+            and _LITE_EP2_STATE is None
+            and not _LITE_EP2_FAILED
+            and _get_lite_ep2_enabled()
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            _ensure_lite_ep2_state(self.ep_rank_id, self.ep_world_size, _hs.device)
+        if (
+            self.ep_world_size == 2
+            and kwargs_mc2.get("quant_mode") == 2
+            and self.moe_expert_num == 256
+            and _hs.dtype == torch.bfloat16
+            and _hs.dim() == 2
+            and _hs.size(0) <= 256
+            and _hs.size(1) == 2048
+            and _ids.size(1) == 8
+        ):
+            _st = _ensure_lite_ep2_state(self.ep_rank_id, self.ep_world_size, _hs.device)
+            if _st is not None:
+                _T = int(_hs.size(0))
+                # Support asymmetric DP (T_local != T_peer): allocate max possible rows for peer up to 256!
+                _max_rows = 2 * _T * 8 if self.global_bs == 0 else min(4096, max(int(self.global_bs), _T + 256) * 8)
+                _ids_i32 = _ids if _ids.dtype == torch.int32 else _ids.to(torch.int32)
+                _wts_f32 = (
+                    token_dispatch_input.topk_weights
+                    if token_dispatch_input.topk_weights.dtype == torch.float32
+                    else token_dispatch_input.topk_weights.to(torch.float32)
+                )
+                _xm = kwargs_mc2.get("x_active_mask", None)
+                if _xm is not None and _xm.numel() >= _T:
+                    _mask_u8 = _xm.view(torch.uint8) if _xm.dtype == torch.bool else _xm.to(torch.uint8)
+                    _has_mask = 1
+                else:
+                    _mask_u8 = _st["empty_u8"]
+                    _has_mask = 0
+                _gl_type = int(kwargs_mc2["expert_token_nums_type"])
+                _expand_x = torch.empty((_max_rows, 2048), dtype=torch.int8, device=_hs.device)
+                _dyn_scale = torch.empty((_max_rows,), dtype=torch.float32, device=_hs.device)
+                _group_list = torch.empty((128,), dtype=torch.int64, device=_hs.device)
+                torch.ops.lite_ep2.dispatch(
+                    _hs.contiguous(),
+                    _ids_i32.contiguous(),
+                    _wts_f32.contiguous(),
+                    _mask_u8.contiguous(),
+                    _st["local_ws"],
+                    _expand_x,
+                    _dyn_scale,
+                    _group_list,
+                    _st["local_va"],
+                    _st["peer_va"],
+                    _st["rank"],
+                    _has_mask,
+                    _gl_type,
+                    _st["nblk"],
+                )
+                if not _st["logged"]:
+                    _st["logged"] = True
+                    print(f"[WAVE3] Lite-EP2 ACTIVE first dispatch T={_T} global_bs={self.global_bs} max_rows={_max_rows} has_mask={_has_mask} gl_type={_gl_type}", flush=True)
+                return MoETokenDispatchOutput(
+                    hidden_states=_expand_x,
+                    dynamic_scale=_dyn_scale,
+                    group_list=_group_list,
+                    group_list_type=_gl_type,
+                    combine_metadata=MoEMC2CombineMetadata(
+                        topk_ids=token_dispatch_input.topk_ids,
+                        topk_weights=token_dispatch_input.topk_weights,
+                        expert_map=token_dispatch_input.routing.expert_map,
+                        ep_recv_counts=None,
+                        tp_recv_counts=None,
+                        assist_info_for_combine=None,
+                        expand_scales=None,
+                        quant=token_dispatch_input.quant,
+                        mc2_mask=token_dispatch_input.routing.mc2_mask if self.global_bs == 0 else None,
+                    ),
+                )
+        elif _get_lite_ep2_enabled() and self.ep_world_size == 2:
+            print(
+                f"[WAVE3] Lite-EP2 FALLBACK! T={_hs.size(0)} H={_hs.size(1)} K={_ids.size(1)} "
+                f"qmode={kwargs_mc2.get('quant_mode')} E={self.moe_expert_num} gbs={self.global_bs} dtype={_hs.dtype}",
+                flush=True,
+            )
         output = torch_npu.npu_moe_distribute_dispatch_v2(**kwargs_mc2)
         # comm_stream.wait_stream(torch.npu.current_stream())
         (
@@ -360,6 +541,20 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
         assert bias is None, "Bias is not supported in MoEAlltoAllvTokenDispatcher."
+
+        if combine_metadata.assist_info_for_combine is None and _LITE_EP2_STATE is not None:
+            _st = _LITE_EP2_STATE
+            _T = int(combine_metadata.topk_ids.size(0))
+            _out = torch.empty((_T, 2048), dtype=torch.bfloat16, device=hidden_states.device)
+            torch.ops.lite_ep2.combine(
+                hidden_states.contiguous(),
+                _st["local_ws"],
+                _out,
+                _st["local_va"],
+                _st["peer_va"],
+                _st["nblk"],
+            )
+            return _out
 
         kwargs_mc2 = self.get_combine_mc_kwargs(hidden_states, combine_metadata)
         combined_output = torch_npu.npu_moe_distribute_combine_v2(**kwargs_mc2)
@@ -475,11 +670,29 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        _probs = combine_metadata.topk_weights.to(hidden_states.dtype)
+        _idx = combine_metadata.expanded_row_idx
+        if (
+            _ensure_fused_unpermute() is not None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and hidden_states.size(1) == 2048
+            and _probs.dim() == 2
+            and _probs.size(1) == 8
+            and _idx.dtype == torch.int32
+        ):
+            final_hidden_states = torch.ops.fused_moe_unpermute.run(
+                hidden_states.contiguous(),
+                _idx.contiguous(),
+                _probs.contiguous(),
+                48,
+            )
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=_idx,
+                probs=_probs,
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 

@@ -1,0 +1,5 @@
+pr: 11
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can use two-die expert exchange and a sharded vocabulary head for greedy decoding.

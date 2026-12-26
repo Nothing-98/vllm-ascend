@@ -205,8 +205,11 @@ def _compress_qsa_groups_kernel(
     ROTARY_DIM: tl.constexpr = _FUSED_ROPE_DIM,
     MROPE_SECTION_H: tl.constexpr = _FUSED_MROPE_SECTIONS[1],
     MROPE_SECTION_W: tl.constexpr = _FUSED_MROPE_SECTIONS[2],
+    GROUP4: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
+    if GROUP4:
+        row = 4 * row + (3 - tl.load(logical_positions_ptr).to(tl.int32) % 4)
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
     end_position = tl.load(logical_positions_ptr + row)
