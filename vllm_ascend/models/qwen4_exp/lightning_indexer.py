@@ -20,6 +20,7 @@ from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend import w9_step as w9
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
@@ -327,6 +328,22 @@ def _prepare_request_batched_lightning_v2(
         )
         if prepared_inputs is not None:
             cu_query, compressed_lengths, residual_lengths = prepared_inputs
+        elif (
+            w9.ENABLED and compress_ratio == 4 and lengths.device.type == "npu"
+            and lengths.dtype == attn_metadata.query_start_loc.dtype == torch.int32
+            and lengths.stride() == attn_metadata.query_start_loc.stride() == (1,)
+        ):
+            # Draft metadata may not come from the main input adapter. Compute
+            # lengths from this draft's live nonnegative sequence lengths only.
+            from vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton import prepare_qsa_lengths
+
+            cu_query = torch.empty_like(attn_metadata.query_start_loc[: requests + 1])
+            compressed_lengths = torch.empty_like(lengths)
+            residual_lengths = torch.empty_like(lengths)
+            prepare_qsa_lengths(
+                lengths, attn_metadata.query_start_loc, compressed_lengths, residual_lengths,
+                cu_query, requests, rows, compress_ratio,
+            )
         else:
             cu_query = attn_metadata.query_start_loc[: requests + 1].clamp_max(rows)
             compressed_lengths = lengths.floor_divide(compress_ratio)
