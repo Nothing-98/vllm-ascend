@@ -37,8 +37,8 @@ P 为输入 tok/s。D 为请求并发、AISBench 输出 tok/s 和 TPOT ms。PC90
 
 ### Wave-3
 
-- P16 · 待双秩验收
-- P128 · 待双秩验收
-- P128_PC90 · 待双秩验收
-- D16 · 待双秩验收
-- D128 · 待双秩验收
+- P16 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=4218b73b-11d8-4189-a444-672cbd4cb6a6&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=1f2d6608-f5f8-4ef6-99f1-d0ad21d37990&aggregationMode=layer&executionScope=main)
+- P128 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=78f999a6-2a72-4892-bc27-90351327c0fa&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=ee7e0179-091c-4232-83cc-5ad21b8aae0b&aggregationMode=layer&executionScope=main)
+- P128_PC90 · [PP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=df6d9f33-3f6e-48b8-9cc5-7f7cc0f3401e&aggregationMode=layer&executionScope=main) · [PP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=a032a335-79a6-427d-9ed8-cc4af5dc0180&aggregationMode=layer&executionScope=main)
+- D16 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=2b45aed8-cdaa-4c47-b851-e697b1bfadb5&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=fca465f1-7b3e-4121-8c85-882345c5558e&aggregationMode=layer&executionScope=main)
+- D128 · [DP0](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=0778063f-6112-46a4-aebc-c911ebf4b49c&aggregationMode=layer&executionScope=main) · [DP1](http://100.105.32.131:8088/kernels?model=qwen4-35b-a3b&run=d5093563-7c20-4b30-bb4a-3b2137ab8d3b&aggregationMode=layer&executionScope=main)
