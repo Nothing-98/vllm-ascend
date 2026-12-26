@@ -1317,6 +1317,11 @@ def lmhead_tp_pad_rows(rows: torch.Tensor, capacity: int, formula: str) -> torch
     if num_rows == capacity:
         return rows
     padding = (0, 0, 0, capacity - num_rows) if rows.dim() == 2 else (0, capacity - num_rows)
+    if (os.environ.get('S54_META') == '1' and rows.dim() == 1
+            and rows.device.type == 'npu' and rows.dtype in (torch.int32, torch.int64)
+            and capacity <= 256):
+        from meta54 import pad1
+        return pad1(rows, 0, capacity - num_rows, 0)
     return torch.nn.functional.pad(rows, padding)
 
 
