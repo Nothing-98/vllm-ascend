@@ -1,0 +1,5 @@
+pr: 10
+entries:
+  - category: performance
+    text: >-
+      Qwen4 can reuse QSA selection and limit HyperConnection buffers to the active role.
