@@ -684,3 +684,319 @@ def try_qsa_c8_union(
         T, B, G, sk, grouped_prefill, reuse_selection, fused_gate,
     )
     return True
+
+
+# =============================================================================
+# Wave-4 True Mega Kernels: Mega-GDN-Prefill V6 & AscendC pack_qsa_indices_v14
+# =============================================================================
+_W4_BUILD_ROOT = os.environ.get("VLLM_ASCEND_W4_BUILD_DIR", "/workspace/build_w4")
+_WS_GDN_V6: dict[int, torch.Tensor] = {}
+
+
+def is_gdn_prefill_v6_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_MEGA_GDN_PREFILL_V6", "0")
+
+
+def is_qsa_pack_v14_enabled() -> bool:
+    return _env_flag("VLLM_ASCEND_QSA_PACK_V14", "0")
+
+
+def _load_w4_ext(subdir: str, mod_name: str) -> Any | None:
+    if mod_name in _EXT_CACHE:
+        return _EXT_CACHE[mod_name]
+    with _EXT_LOCK:
+        if mod_name in _EXT_CACHE:
+            return _EXT_CACHE[mod_name]
+        ext_dir = os.path.join(_W4_BUILD_ROOT, subdir)
+        if not os.path.isdir(ext_dir):
+            logger.warning_once("Wave-4 Mega-kernel dir missing: %s", ext_dir)
+            _EXT_CACHE[mod_name] = None
+            return None
+        if ext_dir not in sys.path:
+            sys.path.insert(0, ext_dir)
+        try:
+            mod = importlib.import_module(mod_name)
+            _EXT_CACHE[mod_name] = mod
+            logger.info_once("Loaded Wave-4 AscendC Mega-Kernel %s from %s", mod_name, ext_dir)
+            return mod
+        except Exception as exc:
+            logger.warning_once("Failed to load Wave-4 Mega-Kernel %s from %s: %s", mod_name, ext_dir, exc)
+            _EXT_CACHE[mod_name] = None
+            return None
+
+
+def can_run_gdn_prefill_v6(
+    layer: Any,
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    attn_metadata: Any,
+) -> bool:
+    if not is_gdn_prefill_v6_enabled():
+        return False
+    if _load_w4_ext("gdn_v6", "gdn_mega_prefill_v6_ext") is None:
+        logger.warning_once("[W4-V6-SKIP] ext_none")
+        return False
+    if (
+        attn_metadata.num_spec_decodes != 0
+        or attn_metadata.num_decodes != 0
+        or attn_metadata.num_prefills <= 0
+    ):
+        logger.warning_once(
+            "[W4-V6-SKIP] not_pure_prefill spec=%s dec=%s pre=%s",
+            attn_metadata.num_spec_decodes, attn_metadata.num_decodes, attn_metadata.num_prefills,
+        )
+        return False
+    if getattr(layer, "_ascend_internal_checkpoint_enabled", False) and getattr(layer, "_exports_checkpoints", False):
+        logger.warning_once("[W4-V6-SKIP] checkpoint_export")
+        return False
+    if (
+        layer.tp_size != 1
+        or layer.head_k_dim != 128
+        or layer.head_v_dim != 128
+        or layer.num_k_heads != 16
+        or layer.num_v_heads != 32
+    ):
+        logger.warning_once(
+            "[W4-V6-SKIP] dims tp=%s hk=%s hv=%s nk=%s nv=%s",
+            layer.tp_size, layer.head_k_dim, layer.head_v_dim, layer.num_k_heads, layer.num_v_heads,
+        )
+        return False
+    if (
+        mixed_qkvz.device.type != "npu"
+        or mixed_qkvz.dtype != torch.bfloat16
+        or mixed_ba.dtype != torch.bfloat16
+        or core_attn_out.dtype != torch.bfloat16
+    ):
+        logger.warning_once(
+            "[W4-V6-SKIP] dtypes dev=%s qkvz=%s ba=%s out=%s",
+            mixed_qkvz.device.type, mixed_qkvz.dtype, mixed_ba.dtype, core_attn_out.dtype,
+        )
+        return False
+    if (
+        mixed_qkvz.ndim != 2
+        or mixed_ba.ndim != 2
+        or mixed_qkvz.stride(-1) != 1
+        or mixed_ba.stride(-1) != 1
+        or mixed_qkvz.shape[1] != 12288
+        or mixed_ba.shape[1] != 64
+        or not core_attn_out.is_contiguous()
+    ):
+        logger.warning_once(
+            "[W4-V6-SKIP] shapes qkvz=%s/%s ba=%s/%s out_contig=%s",
+            tuple(mixed_qkvz.shape), mixed_qkvz.stride(), tuple(mixed_ba.shape), mixed_ba.stride(), core_attn_out.is_contiguous(),
+        )
+        return False
+    if getattr(layer, "activation", "silu") not in ("silu", "swish", True):
+        logger.warning_once("[W4-V6-SKIP] layer_act=%r", getattr(layer, "activation", None))
+        return False
+    if getattr(layer.norm, "activation", "silu") not in ("silu", "swish", "sigmoid"):
+        logger.warning_once("[W4-V6-SKIP] norm_act=%r", getattr(layer.norm, "activation", None))
+        return False
+    if layer.norm.weight.numel() not in (128, 32 * 128):
+        logger.warning_once("[W4-V6-SKIP] norm_w_numel=%s", layer.norm.weight.numel())
+        return False
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    if num_actual_tokens <= 0 or num_actual_tokens > mixed_qkvz.shape[0]:
+        logger.warning_once("[W4-V6-SKIP] num_actual_tokens=%s qkvz0=%s", num_actual_tokens, mixed_qkvz.shape[0])
+        return False
+    prefill_qsl = attn_metadata.prefill_query_start_loc
+    prefill_sidx = attn_metadata.prefill_state_indices
+    prefill_init = attn_metadata.prefill_has_initial_state
+    non_spec_meta = getattr(attn_metadata, "non_spec_prefill_metadata", None)
+    conv_meta = getattr(non_spec_meta, "causal_conv1d", None) if non_spec_meta is not None else None
+    if prefill_qsl is None or prefill_sidx is None or prefill_init is None or conv_meta is None:
+        logger.warning_once(
+            "[W4-V6-SKIP] meta_none qsl=%s sidx=%s init=%s conv=%s",
+            prefill_qsl is None, prefill_sidx is None, prefill_init is None, conv_meta is None,
+        )
+        return False
+    if conv_meta.query_start_loc.shape != prefill_qsl.shape:
+        logger.warning_once("[W4-V6-SKIP] qsl_shape %s vs %s", conv_meta.query_start_loc.shape, prefill_qsl.shape)
+        return False
+    ci = conv_meta.cache_indices
+    if ci.dim() == 2:
+        if ci.shape[0] != prefill_sidx.shape[0]:
+            logger.warning_once("[W4-V6-SKIP] ci2d_shape %s vs %s", ci.shape, prefill_sidx.shape)
+            return False
+    elif ci.shape != prefill_sidx.shape:
+        logger.warning_once("[W4-V6-SKIP] ci1d_shape %s vs %s", ci.shape, prefill_sidx.shape)
+        return False
+    kv = layer.kv_cache
+    conv_state, ssm_state = kv[0], kv[1]
+    if (
+        conv_state.dtype != torch.bfloat16
+        or conv_state.ndim != 3
+        or conv_state.shape[1] < 3
+        or conv_state.shape[2] != 8192
+        or conv_state.stride(1) != 8192
+        or conv_state.stride(2) != 1
+    ):
+        logger.warning_once(
+            "[W4-V6-SKIP] conv_state dtype=%s shape=%s stride=%s",
+            conv_state.dtype, tuple(conv_state.shape), conv_state.stride(),
+        )
+        return False
+    if (
+        ssm_state.dtype not in (torch.bfloat16, torch.float32)
+        or ssm_state.ndim != 4
+        or ssm_state.shape[1] != 32
+        or ssm_state.shape[2] != 128
+        or ssm_state.shape[3] != 128
+        or ssm_state.stride(1) != 16384
+        or ssm_state.stride(2) != 128
+        or ssm_state.stride(3) != 1
+    ):
+        logger.warning_once(
+            "[W4-V6-SKIP] ssm_state dtype=%s shape=%s stride=%s",
+            ssm_state.dtype, tuple(ssm_state.shape), ssm_state.stride(),
+        )
+        return False
+    return True
+
+def run_gdn_prefill_v6(
+    layer: Any,
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    attn_metadata: Any,
+    conv_weights_T: torch.Tensor,
+) -> None:
+    ext = _load_w4_ext("gdn_v6", "gdn_mega_prefill_v6_ext")
+    assert ext is not None
+    dev = mixed_qkvz.device.index or 0
+    ws = _WS_GDN_V6.get(dev)
+    if ws is None:
+        ws = torch.empty((24 * 480 * 1024,), dtype=torch.uint8, device=mixed_qkvz.device)
+        _WS_GDN_V6[dev] = ws
+
+    a_log_t = getattr(layer, "_v6_a_log_f32", None)
+    if a_log_t is None:
+        a_log_t = layer.A_log.to(torch.float32).contiguous()
+        layer._v6_a_log_f32 = a_log_t
+
+    dt_bias_t = getattr(layer, "_v6_dt_bias_f32", None)
+    if dt_bias_t is None:
+        raw_dt = getattr(layer, "_recurrent_dt_bias_fp32", layer.dt_bias)
+        dt_bias_t = raw_dt.to(torch.float32).contiguous()
+        layer._v6_dt_bias_f32 = dt_bias_t
+
+    norm_w_t = getattr(layer, "_v6_norm_w_bf16", None)
+    if norm_w_t is None:
+        norm_w_t = layer.norm.weight.to(torch.bfloat16).contiguous()
+        layer._v6_norm_w_bf16 = norm_w_t
+
+    has_conv_bias = layer.conv1d.bias is not None
+    conv_bias_t = getattr(layer, "_v6_conv_bias_bf16", None)
+    if conv_bias_t is None:
+        conv_bias_t = (
+            layer.conv1d.bias.to(torch.bfloat16).contiguous()
+            if has_conv_bias
+            else _get_empty_bf16(mixed_qkvz.device)
+        )
+        layer._v6_conv_bias_bf16 = conv_bias_t
+
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    conv_state = layer.kv_cache[0]
+    ssm_state = layer.kv_cache[1]
+    cu_seqlens = attn_metadata.prefill_query_start_loc.to(torch.int32).contiguous()
+    sidx = attn_metadata.prefill_state_indices.to(torch.int32).contiguous()
+    prefill_init = attn_metadata.prefill_has_initial_state
+    has_init = prefill_init.to(torch.int32).contiguous()
+
+    conv_meta = attn_metadata.non_spec_prefill_metadata.causal_conv1d
+    if conv_meta.initial_state_mode is not None:
+        from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states
+        conv_state_in = gather_ssm_states(conv_state, sidx.clamp(min=0), prefill_init)
+        conv_in_by_seq = True
+    else:
+        conv_state_in = conv_state
+        conv_in_by_seq = False
+
+    ext.gdn_mega_prefill_v6(
+        mixed_qkvz[:num_actual_tokens],
+        mixed_ba[:num_actual_tokens],
+        conv_weights_T.contiguous(),
+        conv_bias_t,
+        a_log_t,
+        dt_bias_t,
+        norm_w_t,
+        conv_state_in,
+        conv_state,
+        ssm_state,
+        cu_seqlens,
+        sidx,
+        has_init,
+        core_attn_out[:num_actual_tokens],
+        ws,
+        16,
+        32,
+        0,
+        has_conv_bias,
+        2 if getattr(layer.norm, "activation", "silu") == "sigmoid" else 1,
+        True,
+        128.0 ** -0.5,
+        1e-6,
+        float(layer.norm.eps),
+        24,
+        True,
+        conv_in_by_seq,
+    )
+    if core_attn_out.shape[0] > num_actual_tokens:
+        core_attn_out[num_actual_tokens:].zero_()
+    logger.info_once(
+        "Wave-4 Mega-GDN-Prefill V6 (1-Launch 11-in-1 AscendC MIX) ACTIVE "
+        "(T=%d, B=%d, ssm=%s, conv_by_seq=%s)",
+        num_actual_tokens,
+        cu_seqlens.shape[0] - 1,
+        ssm_state.dtype,
+        conv_in_by_seq,
+    )
+
+
+def try_pack_qsa_indices_v14(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    token_to_req: torch.Tensor,
+    out: torch.Tensor,
+    block_topk: int,
+    compress_ratio: int,
+    output_width: int,
+) -> bool:
+    if not is_qsa_pack_v14_enabled():
+        return False
+    ext = _load_w4_ext("qsa_v14", "qsa_v14_ext")
+    if ext is None:
+        return False
+    if (
+        block_indices.device.type != "npu"
+        or block_indices.shape[0] <= 0
+        or block_indices.dtype != torch.int32
+        or out.dtype != torch.int32
+        or query_positions.dtype not in (torch.int32, torch.int64)
+        or sequence_lengths.dtype not in (torch.int32, torch.int64)
+        or token_to_req.dtype not in (torch.int32, torch.int64)
+        or block_indices.stride(1) != 1
+        or out.stride(1) != 1
+        or sequence_lengths.stride(0) != 1
+    ):
+        return False
+    ext.pack_qsa_indices_v14(
+        block_indices,
+        query_positions.to(torch.int32).contiguous(),
+        sequence_lengths.to(torch.int32).contiguous(),
+        token_to_req.to(torch.int32).contiguous(),
+        out,
+        int(block_topk),
+        int(compress_ratio),
+        int(output_width),
+    )
+    logger.info_once(
+        "Wave-4 AscendC pack_qsa_indices_v14 ACTIVE (rows=%d, topk=%d, ratio=%d, width=%d)",
+        block_indices.shape[0],
+        int(block_topk),
+        int(compress_ratio),
+        int(output_width),
+    )
+    return True
