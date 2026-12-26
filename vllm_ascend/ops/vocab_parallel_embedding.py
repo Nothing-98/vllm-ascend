@@ -649,6 +649,10 @@ class AscendLogitsProcessor(LogitsProcessor):
     ) -> torch.Tensor:
         # A draft processor may project a local shard. Existing head-owned
         # kernels expect the full vocabulary and only run with TP=1.
+        if hasattr(lm_head,"_wy_head") and embedding_bias is None:
+            if self.head_dtype not in (None,torch.bfloat16):
+                raise ValueError("P01.17 requires BF16 LM head")
+            return lm_head._wy_head.project(hidden_states)
         projection_hook = self.projection_hook
         if projection_hook is None:
             projection_hook = getattr(lm_head, "projection_hook", None)

@@ -26,4 +26,16 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     """Ascend MTP speculator (MLA draft). All MLA handling is in the base
     (AscendTargetDependentARSpeculator)"""
 
-    pass
+    def load_model(self,target_model):
+        super().load_model(target_model)
+        if __import__("os").getenv("VLLM_QWEN4_HALF_HEAD")=="1":
+            from vllm_ascend.models.qwen4_exp.wy.vocab import bind
+            bind(self)
+
+    def sample_draft(self,hidden_states,sample_src_positions,idx_mapping,temperature,seeds,
+                     draft_step,draft_logits,spec_step_idx=0,num_steps=1):
+        if hasattr(self,"_wy_head") and draft_logits is None and self.acceptance_estimator is None:
+            from vllm_ascend.models.qwen4_exp.wy.vocab import sample
+            return sample(self,hidden_states)
+        return super().sample_draft(hidden_states,sample_src_positions,idx_mapping,temperature,
+                                    seeds,draft_step,draft_logits,spec_step_idx,num_steps)

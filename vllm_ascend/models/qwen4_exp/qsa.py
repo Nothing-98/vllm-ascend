@@ -965,8 +965,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             # Keep main's existing fusion when the optional cache extension is absent.
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
-            qsa_compress_groups_with_ratio_fused(
-                *compression_args,
+            if hasattr(self,"_wy"):
+                fused=self._wy.compress(compression_args,self.k_layernorm.weight,rotary_cache,compressed_cache)
+            if not fused:
+                qsa_compress_groups_with_ratio_fused(
+                    *compression_args,
                 norm_weight=self.k_layernorm.weight,
                 rotary_cache=rotary_cache,
                 compressed_cache=compressed_cache,
@@ -2258,6 +2261,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hasattr(self,"_wy") and self._fused_prepare_rope_eligible(positions) and len(hidden_states):
+            from .wy.indexer import forward
+            return forward(self,positions,hidden_states)
         # A merged C8 layer no longer owns an independent index_qk_proj.
         # Keep the original fallback for all unmerged quantized layouts.
         if not self.fuse_indexer_projection and (
@@ -2330,6 +2336,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self._refresh_mxfp_v_scale(kv_resident=False)
         elif kv_format is QSAKVCacheFormat.INT8_C8:
             self.fa_v.process_weights_after_loading()
+            if __import__("os").getenv("VLLM_QWEN4_P185")=="1":
+                from .wy.indexer import bind
+                bind(self)
 
     def _refresh_mxfp_v_scale(self, kv_resident: bool) -> None:
         scale = self.attn.v_cache_scale
