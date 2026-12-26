@@ -1560,7 +1560,39 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     layer_name: str,
     is_prefill: bool,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
+    from vllm_ascend.models.qwen4_exp.mega_kernels import (
+        can_run_gdn_prefill_v6,
+        is_gdn_prefill_v6_enabled,
+        run_gdn_prefill_v6,
+    )
+    if is_gdn_prefill_v6_enabled():
+        attn_metadata_map = forward_context.attn_metadata
+        if (
+            attn_metadata_map is not None
+            and isinstance(attn_metadata_map, dict)
+            and layer.prefix in attn_metadata_map
+            and get_pcp_group().world_size == 1
+            and not hasattr(getattr(layer, "out_proj", None), "pcp_group")
+        ):
+            am = attn_metadata_map[layer.prefix]
+            if isinstance(am, GDNAttentionMetadata) and can_run_gdn_prefill_v6(
+                layer, mixed_qkvz, mixed_ba, core_attn_out, am
+            ):
+                if getattr(layer, "_ascend_internal_checkpoint_enabled", False):
+                    ensure_gdn_checkpoint_workspace(layer, mixed_qkvz)
+                wait_for_kv_layer_from_connector(layer.prefix)
+                run_gdn_prefill_v6(
+                    layer,
+                    mixed_qkvz,
+                    mixed_ba,
+                    core_attn_out,
+                    am,
+                    _get_packed_conv_weights(layer),
+                )
+                maybe_save_kv_layer_to_connector(layer.prefix, [])
+                return
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
