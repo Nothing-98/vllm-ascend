@@ -404,13 +404,13 @@ def _get_decode_arena(x: torch.Tensor) -> _DecodeArena:
     return ar
 
 
-def prewarm_hc_cv_arenas(ref_tensor: torch.Tensor) -> None:
+def prewarm_hc_cv_arenas(ref_tensor: torch.Tensor, role: str = "both") -> None:
     """Eagerly allocate and synchronize arenas at weight-loading time outside stream capture."""
     if ref_tensor.device.type != "npu":
         return
-    if ref_tensor.device not in _DECODE_ARENAS:
+    if role != "prefill" and ref_tensor.device not in _DECODE_ARENAS:
         _DECODE_ARENAS[ref_tensor.device] = _DecodeArena(ref_tensor)
-    if ref_tensor.device not in _PREFILL_ARENAS:
+    if role != "decode" and ref_tensor.device not in _PREFILL_ARENAS:
         _PREFILL_ARENAS[ref_tensor.device] = _make_prefill_arena(ref_tensor)
     torch.npu.current_stream(ref_tensor.device).synchronize()
 
@@ -598,7 +598,7 @@ def decode_cv_run(
     if m > 128:
         up_gate_mix_mb(ar.a[:m], u_int32, ar.y[:m], ar.w_ring, out, lo=0, m=m, bm=128, bn_c=64)
     else:
-        ut_use = ut_nz if (ut_nz is not None and m <= 96) else ut_nd
+        ut_use = ut_nz if (ut_nz is not None and ut_nz.numel() > 0 and (m <= 96 or ut_nd is None or ut_nd.numel() == 0)) else ut_nd
         torch.mm(ar.a[:m], ut_use, out=ar.w[:m])
         gate_vec(ar.y[:m], ar.w[:m], out, lo=0, n=m)
     return x, out, (inj if write_inj else None)

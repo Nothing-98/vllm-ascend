@@ -226,6 +226,7 @@ class AscendTextGatedResidual(GatedResidual):
         raw_down = self._merged_textgr_down()
         raw_up = self.input_mix_weight_up.weight.detach()
         expected_down_rows = 260 if self.use_combine else 256
+        padded_down_rows = ((expected_down_rows + 15) // 16) * 16
         if (
             self.hc_count != 4
             or self.hyper_hidden_size != 8192
@@ -237,7 +238,9 @@ class AscendTextGatedResidual(GatedResidual):
             or raw_up.device != raw_norm.device
             or raw_down.dtype != torch.bfloat16
             or raw_up.dtype != torch.bfloat16
-            or tuple(raw_down.shape) != (expected_down_rows, 8192)
+            or raw_down.ndim != 2
+            or raw_down.shape[1] != 8192
+            or raw_down.shape[0] not in (expected_down_rows, padded_down_rows)
             or tuple(raw_up.shape) != (8192, 256)
         ):
             self._clear_hc_cv_weights()
@@ -254,45 +257,82 @@ class AscendTextGatedResidual(GatedResidual):
 
         import torch_npu
 
+        role = os.environ.get("VLLM_ASCEND_HC_CV_ROLE", "both").strip().lower()
+        need_prefill = role != "decode"
+        need_decode = role != "prefill"
+        raw_down_eff = raw_down[:expected_down_rows]
         try:
-            down_nd = F.pad(raw_down, (0, 0, 0, 288 - raw_down.shape[0])).clone().contiguous()
-            dt_full_nz = torch_npu.npu_format_cast(down_nd.clone(), ACL_FORMAT_FRACTAL_NZ)
-            up_nd = raw_up.clone().contiguous()
-            ut_nz = torch_npu.npu_format_cast(up_nd.t().contiguous().clone(), ACL_FORMAT_FRACTAL_NZ)
-            if any(torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ for weight in (dt_full_nz, ut_nz)):
-                self._clear_hc_cv_weights()
-                return False
-            dt_nz = dt_full_nz.t()
-            u_int32 = interleave_up_weight(up_nd, bn_c=64)
-            u_int128 = interleave_up_weight(up_nd, bn_c=128)
+            down_nd = F.pad(raw_down_eff, (0, 0, 0, 288 - expected_down_rows)).clone().contiguous()
+            dt_nz = None
+            if need_prefill:
+                dt_full_nz = torch_npu.npu_format_cast(down_nd.clone(), ACL_FORMAT_FRACTAL_NZ)
+                if torch_npu.get_npu_format(dt_full_nz) != ACL_FORMAT_FRACTAL_NZ:
+                    self._clear_hc_cv_weights()
+                    return False
+                dt_nz = dt_full_nz.t()
+            up_nd = raw_up.contiguous()
+            ut_nz = None
+            u_int32 = None
+            u_int128 = None
+            if need_decode:
+                ut_nz = torch_npu.npu_format_cast(up_nd.t().contiguous().clone(), ACL_FORMAT_FRACTAL_NZ)
+                if torch_npu.get_npu_format(ut_nz) != ACL_FORMAT_FRACTAL_NZ:
+                    self._clear_hc_cv_weights()
+                    return False
+                u_int32 = interleave_up_weight(up_nd, bn_c=64)
+            if need_prefill:
+                u_int128 = interleave_up_weight(up_nd, bn_c=128)
+            if not need_decode:
+                down_nd = None
         except RuntimeError as exc:
             logger.warning_once("Qwen4 HC CV-fusion weight preparation failed, retaining stock path: %s", exc)
             self._clear_hc_cv_weights()
             return False
 
+        dummy = torch.empty((0,), dtype=torch.bfloat16, device=raw_norm.device)
         refill_derived(self, "_hc_cv_gamma", gamma)
         refill_derived(self, "_hc_cv_scale", scale)
-        refill_derived(self, "_hc_cv_down_nd", down_nd)
-        refill_derived(self, "_hc_cv_dt_nz", dt_nz)
-        bind_up_derived_data_ptr_safe(self, refill_derived, up_nd, ut_nz)
-        refill_derived(self, "_hc_cv_u_int32", u_int32)
-        refill_derived(self, "_hc_cv_u_int128", u_int128)
+        refill_derived(self, "_hc_cv_down_nd", down_nd if down_nd is not None else dummy)
+        refill_derived(self, "_hc_cv_dt_nz", dt_nz if dt_nz is not None else dummy)
+        if need_decode and need_prefill:
+            bind_up_derived_data_ptr_safe(self, refill_derived, up_nd.clone().contiguous(), ut_nz)
+        elif need_decode:
+            # Decode-only role: ut_nz handles m<=128, u_int32 handles m>128 -> zero up_nd/dt_nz/u_int128!
+            self._hc_cv_up_nd = dummy
+            self._hc_cv_ut_nd = dummy
+            refill_derived(self, "_hc_cv_ut_nz", ut_nz)
+        else:
+            self._hc_cv_up_nd = dummy
+            self._hc_cv_ut_nd = dummy
+            self._hc_cv_ut_nz = dummy
+        refill_derived(self, "_hc_cv_u_int32", u_int32 if u_int32 is not None else dummy)
+        refill_derived(self, "_hc_cv_u_int128", u_int128 if u_int128 is not None else dummy)
         return True
 
     def _can_use_hc_cv(self, hidden_states: torch.Tensor) -> bool:
+        if (
+            self._hc_cv_scale is None
+            or self._hc_cv_gamma is None
+            or hidden_states.device != self._hc_cv_scale.device
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim != 2
+            or hidden_states.shape[1] != 8192
+        ):
+            return False
+        if hidden_states.shape[0] > 256:
+            return (
+                self._hc_cv_dt_nz is not None
+                and self._hc_cv_dt_nz.numel() > 0
+                and self._hc_cv_u_int128 is not None
+                and self._hc_cv_u_int128.numel() > 0
+            )
         return (
-            self._hc_cv_scale is not None
-            and self._hc_cv_gamma is not None
-            and self._hc_cv_down_nd is not None
-            and self._hc_cv_dt_nz is not None
-            and self._hc_cv_ut_nd is not None
+            self._hc_cv_down_nd is not None
+            and self._hc_cv_down_nd.numel() > 0
             and self._hc_cv_ut_nz is not None
+            and self._hc_cv_ut_nz.numel() > 0
             and self._hc_cv_u_int32 is not None
-            and self._hc_cv_u_int128 is not None
-            and hidden_states.device == self._hc_cv_scale.device
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.ndim == 2
-            and hidden_states.shape[1] == 8192
+            and self._hc_cv_u_int32.numel() > 0
         )
 
     def prepare_textgr_nz_weights(self) -> bool:
@@ -505,7 +545,7 @@ def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
                 nz_modules += 1
                 nz_bytes += sum(weight.untyped_storage().nbytes() for weight in (nz_down, nz_up))
     if first_cv_scale is not None:
-        prewarm_hc_cv_arenas(first_cv_scale)
+        prewarm_hc_cv_arenas(first_cv_scale, role=os.environ.get("VLLM_ASCEND_HC_CV_ROLE", "both").strip().lower())
     if cv_modules:
         logger.info("Prepared Qwen4 HC CV-fusion weights for %d modules", cv_modules)
     if nz_modules:
